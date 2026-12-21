@@ -197,6 +197,18 @@ it('a retry waiting for quiet is dropped once the original reading starts late, 
   act(() => handlers.onTranscript?.({ endMs: 21, speaker: 'assistant', startMs: 20, text: 'Rome is 20 degrees.' }))
   await wait(2_000)
   expect(said('d2')).toEqual([['d2', rome]])
+
+  // The voice answering the user in between is not that reading: the retry still comes, in quiet.
+  const oslo = 'Oslo is 3 degrees.'
+  await answer('d3', 'and Oslo?', oslo, 30)
+  act(() => handlers.onSpeechUnheard?.('d3', oslo))
+  act(() => handlers.onTranscript?.({ endMs: 41, speaker: 'user', startMs: 40, text: 'how is it going?' }))
+  act(() => handlers.onSpeakingChange?.(true))
+  act(() => handlers.onTranscript?.({ endMs: 43, speaker: 'assistant', startMs: 42, text: 'Almost there.' }))
+  await wait(1_000)
+  act(() => handlers.onSpeakingChange?.(false))
+  await wait(4_000)
+  expect(said('d3')).toEqual([['d3', oslo], ['d3', oslo]])
 })
 
 it('a new request that reuses the delegation id gets its own retry', async () => {

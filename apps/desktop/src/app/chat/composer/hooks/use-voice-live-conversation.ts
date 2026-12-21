@@ -246,6 +246,8 @@ export function useVoiceLiveConversation({
   const reofferedGenRef = useRef<null | number>(null)
   // Un-marked for a retry and not handed over again yet: the original reading may still start.
   const unmarkedRef = useRef<string[]>([])
+  // The user spoke since the last hand-off: what the voice says next answers them, not that reading.
+  const userSpokeSinceHandOffRef = useRef(false)
   const reofferTimerRef = useRef<null | number>(null)
   // The card asked aloud and the user's spoken answer to it.
   const [askedCard] = useState(() => new LiveAskedCard(() => latest.current.voicePrompts))
@@ -574,8 +576,13 @@ export function useVoiceLiveConversation({
       }
 
     /** The voice is producing output (audio or its transcript): what it was handed so far is being
-     *  heard, so nothing of it is offered again, and a retry still waiting is dropped. */
+     *  heard, so nothing of it is offered again, and a retry still waiting is dropped. Output after
+     *  the user spoke answers them (a status question): the retry waits for quiet instead. */
     const voiceOutput = () => {
+      if (userSpokeSinceHandOffRef.current) {
+        return
+      }
+
       handedRef.current = []
       ledger.mark(unmarkedRef.current)
       unmarkedRef.current = []
@@ -599,6 +606,7 @@ export function useVoiceLiveConversation({
         }
 
         spokenLines.userSaid(fragment)
+        userSpokeSinceHandOffRef.current = true
         floor.userHeard(Date.now())
         resultFlowingRef.current = false
         finishedNote.send()
@@ -816,6 +824,7 @@ export function useVoiceLiveConversation({
         floor.userSpeakingChange(speaking, Date.now())
 
         if (speaking) {
+          userSpokeSinceHandOffRef.current = true
           resultFlowingRef.current = false
           finishedNote.send()
         }
@@ -870,6 +879,7 @@ export function useVoiceLiveConversation({
             cancelReoffer()
           } else if (floorRef.current.free(Date.now())) {
             cancelReoffer()
+            userSpokeSinceHandOffRef.current = false
             session.speak(delegationId, content)
           }
         }, 200)
@@ -1023,6 +1033,7 @@ export function useVoiceLiveConversation({
         ledger.mark(unsaid)
         handedRef.current.push({ content: unsaid.join(' '), sentences: unsaid })
         unmarkedRef.current = []
+        userSpokeSinceHandOffRef.current = false
         resultFlowingRef.current = true
         corrections.resultHandedOff()
       }

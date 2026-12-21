@@ -917,6 +917,8 @@ export function useComposerVoice({
 
   return {
     cancelDictation,
+    // The chat's Stop/Esc: what a live call still has in flight is cancelled with the run.
+    cancelVoicePending: liveConversation.cancelPending,
     conversation,
     dictate,
     endConversation,

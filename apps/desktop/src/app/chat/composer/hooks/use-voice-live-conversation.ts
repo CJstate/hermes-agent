@@ -605,6 +605,15 @@ export function useVoiceLiveConversation({
     }
   }, [retireWaiting])
 
+  /** The chat's own Stop/Esc halted the run: like a spoken cancel for what the voice still has in
+   *  flight (a deferred steer or note and its refusal fallback, the waiting requests), without a
+   *  second interrupt (the halt itself stopped the run). */
+  const cancelPending = useCallback(() => {
+    cancelEpochRef.current += 1
+    cancelWaiting()
+    refreshStatus()
+  }, [cancelWaiting, refreshStatus])
+
   const end = useCallback(async () => {
     startEpochRef.current += 1
     cancelEpochRef.current += 1
@@ -1550,6 +1559,7 @@ export function useVoiceLiveConversation({
   )
 
   return {
+    cancelPending,
     end,
     levelStore,
     micLevelStore: micFeed.level,

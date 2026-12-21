@@ -720,6 +720,28 @@ describe('Live voice: each queued request is its own owner admission', () => {
     expect(onSubmit).toHaveBeenCalledTimes(1)
   })
 
+  // The chat's own Stop/Esc while a steer is in flight: the run is halted, so the steer's refusal
+  // never resubmits the correction as a fresh request.
+  it('a chat Stop while a steer is pending never resubmits it', async () => {
+    let refuse = (_accepted: boolean) => {}
+    const steered = new Promise<boolean>(resolve => (refuse = resolve))
+    const onSteer = vi.fn(() => steered)
+    const { hook, onSubmit, say } = await runningA({ busyInputMode: 'steer', onSteer })
+    await say('del-2', 'And also run the linter')
+
+    expect(onSteer).toHaveBeenCalledTimes(1)
+
+    act(() => hook.result.current.cancelPending())
+    await act(async () => {
+      refuse(false)
+      await steered
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    expect(onSubmit).toHaveBeenCalledTimes(1)
+  })
+
   // Two distinct requests in one Gemini functionCalls frame: a newer request is not a cancel, so
   // both are steered into the running turn.
   it('two requests in one hand-off frame are both steered', async () => {

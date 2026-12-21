@@ -862,7 +862,10 @@ export function useVoiceLiveConversation({
 
           if (keepsTurn && waits && latest.current.turnStarts) {
             const entry: { admission?: string; id: string; request: null | string } = { id: delegationId, request }
-            const leave = () => (queuedRef.current = queuedRef.current.filter(queued => queued !== entry))
+            const leave = () => {
+              queuedRef.current = queuedRef.current.filter(queued => queued !== entry)
+              refreshStatus()
+            }
             queuedRef.current.push(entry)
             taskInCallRef.current = true
             floor.touch(Date.now())

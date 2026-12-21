@@ -31,4 +31,19 @@ describe('watchTurnStarts', () => {
     expect(admissionTurn(starts, 'adm-a')).toEqual({ over: true, started: true, window: { after: 'u-a', through: 'a-1' } })
     expect(admissionTurn(starts, 'adm-c')).toEqual({ over: false, started: false })
   })
+
+  // A fresh draft's chat gets its runtime id after its first send: that turn's start may already be
+  // stamped when the watch attaches.
+  it('records the start already stamped when it attaches', () => {
+    $sessionStates.set({ s2: state('adm-a', 'u-a') })
+    const starts: TurnStart[] = []
+    const stop = watchTurnStarts('s2', starts)
+    $sessionStates.set({ s2: state('adm-b', 'a-1') })
+    stop()
+
+    expect(starts).toEqual([
+      { admissionId: 'adm-a', anchorId: 'u-a' },
+      { admissionId: 'adm-b', anchorId: 'a-1' }
+    ])
+  })
 })

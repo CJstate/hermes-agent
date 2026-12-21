@@ -49,9 +49,16 @@ export function inTurnWindow(messages: ChatMessage[], window: TurnWindow | undef
   return messages.slice(after + 1, end)
 }
 
-/** Record every turn start of runtime session `sessionId` into `starts` until the returned stop. */
+/** Record every turn start of runtime session `sessionId` into `starts` until the returned stop,
+ *  beginning with the one already stamped (a fresh draft's chat gets its id after its first send,
+ *  whose start may land before this watch attaches). */
 export function watchTurnStarts(sessionId: string, starts: TurnStart[]): () => void {
-  let last = $sessionStates.get()[sessionId]?.turnAnchorAdmissionId ?? null
+  const current = $sessionStates.get()[sessionId]
+  let last = current?.turnAnchorAdmissionId ?? null
+
+  if (last && !starts.some(start => start.admissionId === last)) {
+    starts.push({ admissionId: last, anchorId: current?.turnAnchorId ?? null })
+  }
 
   return $sessionStates.listen(states => {
     const state = states[sessionId]

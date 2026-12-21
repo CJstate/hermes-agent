@@ -220,7 +220,7 @@ describe('Live voice: each queued request is its own owner admission', () => {
     const said = (id: string) => transport.speak.filter(([to]) => to === id).map(([, text]) => text).join(' ')
     const speaking = (on: boolean) => act(() => handlers.onSpeakingChange?.(on))
 
-    return { idle, onInterrupt, onSubmit, push, said, say, speaking, start, wait }
+    return { hook, idle, onInterrupt, onSubmit, push, said, say, speaking, start, wait }
   }
 
   /** Voice A (`Run the slow build`) handed off and running. */
@@ -313,6 +313,17 @@ describe('Live voice: each queued request is its own owner admission', () => {
     expect(onInterrupt).not.toHaveBeenCalled()
     expect(said('del-2')).toContain('The linter is clean.')
     expect(said('del-2')).not.toContain('typed answer')
+  })
+
+  // Refused while a typed turn runs (no delegation holds the call): nothing waits, the call listens.
+  it('a refused request spoken during a typed turn leaves the call listening', async () => {
+    const { hook, say, start, wait } = await admissionChat({ refuse: ['and'] })
+    start('adm-typed', 'u-t', 'Summarise the log')
+    await wait(500)
+    await say('del-2', 'And also run the linter')
+    await wait(500)
+
+    expect(hook.result.current.status).toBe('listening')
   })
 
   // A typed request queued between voice A and B is its own admission: its answer is neither A's

@@ -176,7 +176,19 @@ describe('Live voice: each queued request is its own owner admission', () => {
     const cancelAdmission = cancels.current
     // Each admission's receipt status (`prompt.receipt`); queued unless set.
     const receipts = new Map<string, string>()
-    const admissionStatus = vi.fn(async (admission: string) => receipts.get(admission) ?? 'queued')
+    // A receipt read can be held in flight (`receiptGate.hold()`) until `receiptGate.open()`.
+    const receiptGate = {
+      held: null as null | Promise<void>,
+      hold: () => void (receiptGate.held = new Promise<void>(resolve => (receiptGate.open = resolve))),
+      open: () => {}
+    }
+
+    const admissionStatus = vi.fn(async (admission: string) => {
+      const asked = receipts.get(admission) ?? 'queued'
+      await receiptGate.held
+
+      return asked
+    })
     // Acks held back (`held`) until `ack(name)`.
     const acks = new Map<string, () => void>()
 
@@ -214,7 +226,8 @@ describe('Live voice: each queued request is its own owner admission', () => {
     await act(async () => {
       await hook.result.current.start()
     })
-    const handlers = transport.handlers[0]
+    // The current call's handlers (a new call registers its own).
+    const handlersNow = () => transport.handlers.at(-1)!
     const heard = [{ endMs: 1_000, speaker: 'user' as const, startMs: 0, text: 'Run the slow build' }]
     const push = (id: string, role: 'assistant' | 'user', text: string) =>
       chat.messages.push({ id, parts: [{ text, type: 'text' }], role } as ChatMessage)
@@ -222,7 +235,7 @@ describe('Live voice: each queued request is its own owner admission', () => {
 
     const say = (id: string, request: string, action: 'ask' | 'cancel' = 'ask') =>
       act(async () => {
-        void handlers.onDelegation(id, heard, { action, request })
+        void handlersNow().onDelegation(id, heard, { action, request })
         await Promise.resolve()
         await Promise.resolve()
       })
@@ -236,7 +249,7 @@ describe('Live voice: each queued request is its own owner admission', () => {
 
     const idle = () => hook.rerender({ busy: false })
     const said = (id: string) => transport.speak.filter(([to]) => to === id).map(([, text]) => text).join(' ')
-    const speaking = (on: boolean) => act(() => handlers.onSpeakingChange?.(on))
+    const speaking = (on: boolean) => act(() => handlersNow().onSpeakingChange?.(on))
 
     const ack = (name: string) =>
       act(async () => {
@@ -245,7 +258,7 @@ describe('Live voice: each queued request is its own owner admission', () => {
         await Promise.resolve()
       })
 
-    return { ack, cancelAdmission, cancels, chat, hook, idle, receipts, onInterrupt, onSubmit, push, said, say, speaking, start, wait }
+    return { ack, cancelAdmission, cancels, chat, hook, idle, receiptGate, receipts, onInterrupt, onSubmit, push, said, say, speaking, start, wait }
   }
 
   /** Voice A (`Run the slow build`) handed off and running. */
@@ -583,5 +596,53 @@ describe('Live voice: each queued request is its own owner admission', () => {
     await chat.wait(5_000)
 
     expect(chat.said('del-2')).toContain('The linter is clean.')
+  })
+
+  // A refused send (middleware, the session lock) has no turn of its own: it releases the call,
+  // and neither a typed turn's answer nor a cancel ever lands on it.
+  it('a refused send releases the call', async () => {
+    const chat = await admissionChat({ refuse: ['run'] })
+    await chat.say('del-1', 'Run the slow build')
+    await chat.wait(500)
+
+    expect(chat.hook.result.current.status).toBe('listening')
+
+    chat.start('adm-typed', 'u-t', 'Summarise the log')
+    chat.push('t-1', 'assistant', 'The typed reply.')
+    chat.idle()
+    await chat.wait(4_000)
+    await chat.say('del-2', 'Cancel that', 'cancel')
+
+    expect(chat.said('del-1')).toBe('')
+    expect(chat.onInterrupt).not.toHaveBeenCalled()
+  })
+
+  // A receipt read for an ended call answers after a new call reused the request id: the new
+  // request keeps the call, and its own answer is said.
+  it('a late receipt from an ended call never clears the new one', async () => {
+    const chat = await admissionChat()
+    await chat.say('del-1', 'Run the slow build')
+    chat.receipts.set('adm-run', 'terminal')
+    chat.receiptGate.hold()
+    await chat.wait(3_000)
+    await act(async () => {
+      await chat.hook.result.current.end()
+    })
+    await act(async () => {
+      await chat.hook.result.current.start()
+    })
+    await chat.say('del-1', 'Rerun the slow build')
+    await act(async () => {
+      chat.receiptGate.open()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    chat.start('adm-rerun', 'u-r', 'Rerun the slow build')
+    await chat.wait(500)
+    chat.push('r-1', 'assistant', 'The rerun passed.')
+    chat.idle()
+    await chat.wait(5_000)
+
+    expect(chat.said('del-1')).toContain('The rerun passed.')
   })
 })

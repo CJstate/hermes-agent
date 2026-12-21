@@ -1018,7 +1018,15 @@ export function useVoiceLiveConversation({
             if (own.cancelled && admitted && admitted.admissionId) {
               // A spoken cancel came before the ack: retire what it names.
               retireWaiting(own, admitted.admissionId)
-            } else if (delegationRef.current === delegationId) {
+            } else if (delegationRef.current !== delegationId) {
+              return
+            } else if (admitted === false) {
+              // Refused (middleware, the session lock): no turn of its own, so it holds the call no more.
+              setDelegation(null)
+              promoteStarted()
+              refreshStatus()
+            } else {
+              // An ack naming no admission (or a caller that returns none) is a legacy gateway's.
               activeAdmissionRef.current = admitted ? admitted.admissionId : null
             }
           }, error => {
@@ -1100,6 +1108,7 @@ export function useVoiceLiveConversation({
     cancelRunning,
     cancelWaiting,
     corrections,
+    promoteStarted,
     retireWaiting,
     end,
     finishedNote,
@@ -1264,7 +1273,11 @@ export function useVoiceLiveConversation({
         .then(state => {
           const unstarted = !admissionTurn(latest.current.turnStarts?.() ?? [], admission).started
 
-          if ((state === 'terminal' || state === 'unknown') && unstarted && delegationRef.current === delegationId) {
+          // Still this call, this request and this admission: a late receipt never clears a newer one.
+          const current =
+            sessionRef.current === session && delegationRef.current === delegationId && activeAdmissionRef.current === admission
+
+          if ((state === 'terminal' || state === 'unknown') && unstarted && current) {
             handOver()
             refreshStatus()
           }

@@ -164,7 +164,9 @@ describe('Live voice: each queued request is its own owner admission', () => {
   /** A call in a fake chat: the owner's turn starts by admission (what `turnAdmissionId` and
    *  `turnAnchorId` record live), real reply windows and collection. */
   async function admissionChat({
+    busyInputMode = 'queue' as 'queue' | 'steer',
     held = [] as string[],
+    onSteer = undefined as undefined | ((text: string, mode?: 'interrupt' | 'steer') => Promise<boolean>),
     refuse = [] as string[],
     untracked = [] as string[]
   } = {}) {
@@ -207,7 +209,7 @@ describe('Live voice: each queued request is its own owner admission', () => {
         useVoiceLiveConversation({
           busy,
           admissionStatus,
-          busyInputMode: 'queue',
+          busyInputMode,
           cancelAdmission: cancels.current,
           consumePendingResponse: turn => {
             chat.spoken = inTurnWindow(chat.messages, turn).findLast(message => message.role === 'assistant')?.id ?? chat.spoken
@@ -215,6 +217,7 @@ describe('Live voice: each queued request is its own owner admission', () => {
           enabled: true,
           mode: 'gemini-live',
           onInterrupt,
+          onSteer,
           onSubmit,
           pendingResponse: turn => collectUnspokenTurnSpeech(inTurnWindow(chat.messages, turn), chat.spoken, continuesTurn),
           seedHistory: () => [],
@@ -262,7 +265,7 @@ describe('Live voice: each queued request is its own owner admission', () => {
   }
 
   /** Voice A (`Run the slow build`) handed off and running. */
-  async function runningA(options?: { held?: string[]; refuse?: string[]; untracked?: string[] }) {
+  async function runningA(options?: Parameters<typeof admissionChat>[0]) {
     const chat = await admissionChat(options)
     await chat.say('del-1', 'Run the slow build')
     chat.start('adm-run', 'u-a', 'Run the slow build')
@@ -654,5 +657,30 @@ describe('Live voice: each queued request is its own owner admission', () => {
     await chat.wait(5_000)
 
     expect(chat.said('del-1')).toContain('The rerun passed.')
+  })
+
+  // A spoken correction steered into A while A ran: A finishes (and lets the call go) before the
+  // steer comes back refused. The correction is still sent as a fresh request, never lost.
+  it('a correction refused after its turn finished is still sent', async () => {
+    let refuse = (_accepted: boolean) => {}
+    const steered = new Promise<boolean>(resolve => (refuse = resolve))
+    const onSteer = vi.fn(() => steered)
+    const { idle, onSubmit, push, say, wait } = await runningA({ busyInputMode: 'steer', onSteer })
+    await say('del-2', 'And also run the linter')
+
+    expect(onSteer).toHaveBeenCalledTimes(1)
+
+    push('a-1', 'assistant', 'The build passed.')
+    idle()
+    await wait(6_000)
+    await act(async () => {
+      refuse(false)
+      await steered
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    expect(onSubmit).toHaveBeenCalledTimes(2)
+    expect(onSubmit).toHaveBeenLastCalledWith('And also run the linter', expect.any(String))
   })
 })

@@ -623,14 +623,15 @@ export function useVoiceLiveConversation({
     ) => {
       idleHoldMsRef.current = STEER_SETTLE_MS
       forgetUnsaid()
-      const own = activeEntryRef.current ?? undefined
       // Only a known refusal is a fresh request: a steer that failed ambiguously may have landed,
-      // and sending it again would run it twice.
+      // and sending it again would run it twice. The call and the generation decide, never whether
+      // the turn it corrected still holds the call: one that finished meanwhile still gets its fresh
+      // request, so the words are never lost.
       void Promise.resolve()
         .then(() => steer(prompt))
         .then(
           accepted => {
-            if (delegationGenRef.current === generation && accepted === false && stillOwns(session, own)) {
+            if (delegationGenRef.current === generation && accepted === false && stillOwns(session)) {
               submit()
             }
           },
@@ -696,12 +697,12 @@ export function useVoiceLiveConversation({
       submit: () => void
     ) => {
       idleHoldMsRef.current = STEER_SETTLE_MS
-      const own = activeEntryRef.current ?? undefined
-      // Keep GPT-Live's queued reading on hold until a refused note has replaced the request.
+      // Keep GPT-Live's queued reading on hold until a refused note has replaced the request. Like a
+      // steer, the call and the generation decide (the noted turn may have finished meanwhile).
       return Promise.resolve(note(prompt))
         .catch(() => false)
         .then(accepted => {
-          if (!stillOwns(session, own) || delegationGenRef.current !== generation) {
+          if (!stillOwns(session) || delegationGenRef.current !== generation) {
             return
           }
 

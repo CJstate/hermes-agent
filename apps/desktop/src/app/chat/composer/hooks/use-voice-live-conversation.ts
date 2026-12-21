@@ -458,13 +458,19 @@ export function useVoiceLiveConversation({
       // already running (its tool call was answered as working), never a newer request that
       // supersedes and fails it.
       if (action === 'ask' && request !== null && delegationRef.current && request === runningRequestRef.current) {
+        // Not a newer request: a pending steer's refusal fallback still belongs to the original.
+        if (delegationGenRef.current === generation) {
+          delegationGenRef.current -= 1
+        }
+
         return
       }
 
       if (action === 'steer' && busyRef.current && steer) {
         redirectRunningTurn(steer, prompt, generation, submit)
       } else if (
-        action === 'ask' &&
+        // GPT-Live's ordinary hand-off carries no action: it is a request too.
+        (action === undefined || action === 'ask') &&
         latest.current.busyInputMode === 'steer' &&
         busyRef.current &&
         delegationRef.current &&

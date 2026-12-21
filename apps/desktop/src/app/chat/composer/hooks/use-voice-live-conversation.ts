@@ -96,6 +96,8 @@ interface VoiceLiveConversationOptions {
   turnStarts?: () => readonly TurnStart[]
   /** The owner's receipt status of an admission (`prompt.receipt`): a queued one that ended unstarted. */
   admissionStatus?: (admissionId: string) => Promise<null | string>
+  /** Retire a waiting admission on the owner (`prompt.cancel`): a spoken cancel drops what waits too. */
+  cancelAdmission?: (admissionId: string) => Promise<unknown> | void
   /** Text turns to seed the live model with when the session opens. */
   seedHistory: () => LiveHistoryMessage[]
   /** How far the running turn has got (quiet progress for the voice). */
@@ -103,6 +105,16 @@ interface VoiceLiveConversationOptions {
   /** A clarify question or approval the turn is blocked on: asked aloud, answered by voice. */
   voicePrompts?: VoicePrompts
   beforeMicOpen?: () => Promise<void> | void
+}
+
+/** A request waiting for its own admission's turn (busy_input_mode steer/queue). */
+interface QueuedDelegation {
+  /** The owner admission its submit got (absent until the ack). */
+  admission?: string
+  /** A spoken cancel dropped it before its ack came back. */
+  cancelled?: boolean
+  id: string
+  request: null | string
 }
 
 /** Our own machine reasons a live call can end with, each with i18n copy. */
@@ -166,6 +178,7 @@ export function useVoiceLiveConversation({
   seedHistory,
   turnStarts,
   admissionStatus,
+  cancelAdmission,
   turnProgress,
   voicePrompts,
   beforeMicOpen
@@ -223,7 +236,7 @@ export function useVoiceLiveConversation({
   // Requests made while a turn ran (busy_input_mode steer/queue), oldest first, each bound to the
   // owner admission its submit got (undefined until the ack): it takes the call over once that
   // admission's turn starts, and leaves when it was refused or ended unstarted.
-  const queuedRef = useRef<{ admission?: string; id: string; request: null | string }[]>([])
+  const queuedRef = useRef<QueuedDelegation[]>([])
   // The running delegation's admission (undefined: not acked yet; null: untracked).
   const activeAdmissionRef = useRef<null | string | undefined>(null)
   const receiptCheckedAtRef = useRef(0)
@@ -317,7 +330,8 @@ export function useVoiceLiveConversation({
     consumePendingResponse,
     seedHistory,
     turnStarts,
-    admissionStatus
+    admissionStatus,
+    cancelAdmission
   })
 
   latest.current = {
@@ -339,7 +353,8 @@ export function useVoiceLiveConversation({
     consumePendingResponse,
     seedHistory,
     turnStarts,
-    admissionStatus
+    admissionStatus,
+    cancelAdmission
   }
 
   // eslint-disable-next-line hermes-desktop/no-atom-mirrored-ref -- legitimate non-atom ref write (see eslint rule comment)
@@ -448,6 +463,20 @@ export function useVoiceLiveConversation({
         })
     }
   }, [refreshStatus])
+
+  /** "Cancel that" drops what waits as well: each waiting request's admission is retired on the
+   *  owner (one not acked yet is retired when its ack comes back). */
+  const cancelWaiting = useCallback(() => {
+    for (const entry of queuedRef.current) {
+      entry.cancelled = true
+
+      if (entry.admission) {
+        void Promise.resolve(latest.current.cancelAdmission?.(entry.admission)).catch(() => undefined)
+      }
+    }
+
+    queuedRef.current = []
+  }, [])
 
   const end = useCallback(async () => {
     startEpochRef.current += 1
@@ -787,7 +816,7 @@ export function useVoiceLiveConversation({
           // "Cancel that" is taken: it never opens the next request.
           delegatedThroughRef.current = delegationPrompt(context, delegatedThroughRef.current).through
           void latest.current.onInterrupt?.()
-          queuedRef.current = []
+          cancelWaiting()
           setDelegation(null)
           forgetUnsaid()
           progressNoteRef.current = null
@@ -861,7 +890,7 @@ export function useVoiceLiveConversation({
           const waits = busyRef.current || delegationRef.current !== null || queuedRef.current.length > 0
 
           if (keepsTurn && waits && latest.current.turnStarts) {
-            const entry: { admission?: string; id: string; request: null | string } = { id: delegationId, request }
+            const entry: QueuedDelegation = { id: delegationId, request }
             const leave = () => {
               queuedRef.current = queuedRef.current.filter(queued => queued !== entry)
               refreshStatus()
@@ -873,7 +902,10 @@ export function useVoiceLiveConversation({
             void Promise.resolve(latest.current.onSubmit(prompt, turnContext)).then(
               admitted => {
                 // Refused, or accepted with no admission to follow: no turn of its own to wait for.
-                if (admitted && admitted.admissionId) {
+                if (admitted && admitted.admissionId && entry.cancelled) {
+                  // Cancelled before its ack came back: retire it now.
+                  void Promise.resolve(latest.current.cancelAdmission?.(admitted.admissionId)).catch(() => undefined)
+                } else if (admitted && admitted.admissionId) {
                   entry.admission = admitted.admissionId
                 } else {
                   leave()
@@ -989,6 +1021,7 @@ export function useVoiceLiveConversation({
     }
   }, [
     askedCard,
+    cancelWaiting,
     corrections,
     end,
     finishedNote,

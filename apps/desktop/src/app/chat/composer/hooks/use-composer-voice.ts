@@ -338,6 +338,12 @@ export function useComposerVoice({
     return voiceConversationActive && sessionId ? watchTurnStarts(sessionId, starts) : undefined
   }, [sessionId, voiceConversationActive])
 
+  /** Retire a waiting admission (`prompt.cancel`; a started one is interrupted in the same call). */
+  const cancelAdmission = (admissionId: string) =>
+    requestGateway && sessionId
+      ? requestGateway('prompt.cancel', { admission_id: admissionId, session_id: sessionId })
+      : undefined
+
   /** The owner's receipt status of `admissionId` (`prompt.receipt`), null when it cannot be read. */
   const admissionStatus = async (admissionId: string): Promise<null | string> => {
     if (!requestGateway || !sessionId) {
@@ -607,6 +613,7 @@ export function useComposerVoice({
     beginSpokenLine,
     onSubmit: submitLiveDelegation,
     admissionStatus,
+    cancelAdmission,
     pendingResponse: pendingTurnResponse,
     seedHistory: seedLiveHistory,
     turnStarts: () => turnStartsRef.current

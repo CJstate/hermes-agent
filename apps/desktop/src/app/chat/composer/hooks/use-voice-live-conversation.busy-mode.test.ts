@@ -166,6 +166,7 @@ describe('Live voice: each queued request is its own owner admission', () => {
     const continuesTurn = (message: ChatMessage) => message.voiceAside === true
     const chat = { messages: [] as ChatMessage[], spoken: null as null | string, starts: [] as TurnStart[] }
     const onInterrupt = vi.fn()
+    const cancelAdmission = vi.fn()
 
     // Each spoken request is admitted as `adm-<request's first word>`, or refused.
     const onSubmit = vi.fn((text: string): LiveAdmission => {
@@ -179,6 +180,7 @@ describe('Live voice: each queued request is its own owner admission', () => {
         useVoiceLiveConversation({
           busy,
           busyInputMode: 'queue',
+          cancelAdmission,
           consumePendingResponse: turn => {
             chat.spoken = inTurnWindow(chat.messages, turn).findLast(message => message.role === 'assistant')?.id ?? chat.spoken
           },
@@ -202,9 +204,9 @@ describe('Live voice: each queued request is its own owner admission', () => {
       chat.messages.push({ id, parts: [{ text, type: 'text' }], role } as ChatMessage)
     const wait = (ms: number) => act(() => void vi.advanceTimersByTime(ms))
 
-    const say = (id: string, request: string) =>
+    const say = (id: string, request: string, action: 'ask' | 'cancel' = 'ask') =>
       act(async () => {
-        void handlers.onDelegation(id, heard, { action: 'ask', request })
+        void handlers.onDelegation(id, heard, { action, request })
         await Promise.resolve()
         await Promise.resolve()
       })
@@ -220,7 +222,7 @@ describe('Live voice: each queued request is its own owner admission', () => {
     const said = (id: string) => transport.speak.filter(([to]) => to === id).map(([, text]) => text).join(' ')
     const speaking = (on: boolean) => act(() => handlers.onSpeakingChange?.(on))
 
-    return { hook, idle, onInterrupt, onSubmit, push, said, say, speaking, start, wait }
+    return { cancelAdmission, hook, idle, onInterrupt, onSubmit, push, said, say, speaking, start, wait }
   }
 
   /** Voice A (`Run the slow build`) handed off and running. */
@@ -313,6 +315,26 @@ describe('Live voice: each queued request is its own owner admission', () => {
     expect(onInterrupt).not.toHaveBeenCalled()
     expect(said('del-2')).toContain('The linter is clean.')
     expect(said('del-2')).not.toContain('typed answer')
+  })
+
+  // "Cancel that" with A running and B waiting: A stops as today, and B's admission is retired on
+  // the owner (prompt.cancel), so B never answers.
+  it('a spoken cancel retires the waiting admissions', async () => {
+    const { cancelAdmission, idle, onInterrupt, push, said, say, start, wait } = await runningA()
+    await say('del-2', 'And also run the linter')
+    await say('del-3', 'Cancel that', 'cancel')
+
+    expect(onInterrupt).toHaveBeenCalledTimes(1)
+    expect(cancelAdmission).toHaveBeenCalledExactlyOnceWith('adm-and')
+
+    // Even if the owner ran it anyway, nothing waits for it: it is never said in the call.
+    idle()
+    start('adm-and', 'u-b', 'And also run the linter')
+    push('b-1', 'assistant', 'The linter is clean.')
+    idle()
+    await wait(5_000)
+
+    expect(said('del-2')).toBe('')
   })
 
   // Refused while a typed turn runs (no delegation holds the call): nothing waits, the call listens.

@@ -230,6 +230,8 @@ export function useVoiceLiveConversation({
   const floorRef = useRef(initialFloor)
   // Bumped by every delegation: a steer refused after a newer request or a cancel must not resubmit.
   const delegationGenRef = useRef(0)
+  // The request last sent to Hermes: only its send failure is the call's to report and clear.
+  const submittedRef = useRef<null | symbol>(null)
   // This call has handed Hermes a task: a status question is about it.
   const taskInCallRef = useRef(false)
   // The last user words a delegation took (`delegationPrompt`'s `delegatedThrough`): a later request
@@ -779,10 +781,13 @@ export function useVoiceLiveConversation({
           resultFlowingRef.current = false
           latest.current.consumePendingResponse()
           refreshStatus()
+          const sent = Symbol('submitted request')
+          submittedRef.current = sent
           void Promise.resolve(latest.current.onSubmit(prompt, turnContext)).catch(error => {
-            // A failure that lands after this call ended, or after a newer request replaced this
-            // one, is not the current call's to report or to clear.
-            if (sessionRef.current !== session || delegationGenRef.current !== generation) {
+            // A failure that lands after this call ended, or after a newer request was sent in its
+            // place, is not the current call's to report or to clear. A repeated hand-off that was
+            // dropped as this same request sent nothing, so this one is still the call's.
+            if (sessionRef.current !== session || submittedRef.current !== sent) {
               return
             }
 

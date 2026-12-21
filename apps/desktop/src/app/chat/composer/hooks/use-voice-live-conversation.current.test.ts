@@ -96,9 +96,12 @@ describe('Callbacks from a call that is no longer current', () => {
 
   it('drops the old call\'s callbacks once a replacement call has started, and keeps the new call\'s', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
-    // The old call's request fails only after the replacement call is up.
+    // The old call's request fails only after the replacement call is up; the new call's own
+    // request fails after the voice repeated its hand-off.
     const failing = Promise.withResolvers<void>()
-    const hook = mountLive(vi.fn().mockReturnValueOnce(failing.promise))
+    const failingNew = Promise.withResolvers<void>()
+    const onSubmit = vi.fn().mockReturnValueOnce(failing.promise).mockReturnValueOnce(failingNew.promise)
+    const hook = mountLive(onSubmit)
 
     await act(async () => {
       await hook.result.current.start()
@@ -135,6 +138,16 @@ describe('Callbacks from a call that is no longer current', () => {
 
     expect(vi.getTimerCount()).toBeGreaterThan(timers)
     expect($notifications.get().map(n => n.message)).toEqual(['fresh vendor error'])
+
+    // The repeated hand-off of the request already sent is dropped (it sends nothing), so the
+    // original send's failure is still the call's: reported, not swallowed.
+    const ask = { action: 'ask' as const, request: 'check the calendar' }
+    const asked = { ...late, text: 'check the calendar', utterance: 2 }
+    await act(async () => current.onDelegation('d2', [asked], { ...ask, utterance: 2 }))
+    await act(async () => current.onDelegation('d2-again', [asked, { ...asked, utterance: 3 }], { ...ask, utterance: 3 }))
+    expect(onSubmit).toHaveBeenCalledTimes(2)
+    await act(async () => failingNew.reject(new Error('new agent unavailable')))
+    expect($notifications.get().map(n => n.message)).toEqual(['new agent unavailable', 'fresh vendor error'])
   })
 
   // Answered or not, the old call's "Yes" is never the next call's request, and the next call's

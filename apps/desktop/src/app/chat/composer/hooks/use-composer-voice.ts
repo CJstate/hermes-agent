@@ -616,7 +616,8 @@ export function useComposerVoice({
     cancelAdmission,
     pendingResponse: pendingTurnResponse,
     seedHistory: seedLiveHistory,
-    turnStarts: () => turnStartsRef.current
+    // Admission tracking only where the owner admits prompts (a legacy gateway's ack names none).
+    turnStarts: serverOwnsComposerQueue(sessionId ?? sessionKey) ? () => turnStartsRef.current : undefined
   })
 
   // Chained Voice Chat's waveform is the shared mic's level; its live words are the turn's live STT.

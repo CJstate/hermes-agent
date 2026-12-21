@@ -245,6 +245,7 @@ export function useVoiceLiveConversation({
   // cancel came before its ack (then it is retired when the ack names it).
   const activeEntryRef = useRef<null | QueuedDelegation>(null)
   const receiptCheckedAtRef = useRef(0)
+  const activeCheckedAtRef = useRef(0)
   // The sentences of this delegation's reply already handed to the voice (lib/voice-live-reply.ts).
   const ledgerRef = useRef<null | SpokenLedger>(null)
   ledgerRef.current ??= new SpokenLedger()
@@ -470,8 +471,6 @@ export function useVoiceLiveConversation({
     }
   }, [refreshStatus])
 
-  /** "Cancel that" drops what waits as well: each waiting request's admission is retired on the
-   *  owner (one not acked yet is retired when its ack comes back). */
   /** Retire `admission` in the chat `entry` was submitted in. A failed cancel is reported with a
    *  retry: the request is otherwise still queued on the owner and would run. */
   const retireWaiting = useCallback(
@@ -493,6 +492,8 @@ export function useVoiceLiveConversation({
     [t]
   )
 
+  /** "Cancel that" drops what waits as well: each waiting request's admission is retired on the
+   *  owner (one not acked yet is retired when its ack comes back). */
   const cancelWaiting = useCallback(() => {
     for (const entry of queuedRef.current) {
       entry.cancelled = true
@@ -520,7 +521,14 @@ export function useVoiceLiveConversation({
       return
     }
 
-    if (!delegationRef.current || !own || own.id !== delegationRef.current || admission === null) {
+    if (!delegationRef.current || !own || own.id !== delegationRef.current) {
+      return
+    }
+
+    // An ack naming no admission is a legacy gateway's: its turn is stopped as before.
+    if (admission === null) {
+      void latest.current.onInterrupt?.()
+
       return
     }
 
@@ -1240,6 +1248,29 @@ export function useVoiceLiveConversation({
       promoteStarted()
     }
 
+    /** The running request's admission, read from its receipt while nothing runs: ended without
+     *  starting, it holds the call no longer. */
+    const releaseIfEnded = (admission: string) => {
+      const status = latest.current.admissionStatus
+      const now = Date.now()
+
+      if (!status || busyRef.current || now - activeCheckedAtRef.current < RECEIPT_CHECK_MS) {
+        return
+      }
+
+      activeCheckedAtRef.current = now
+      void status(admission)
+        .catch(() => null)
+        .then(state => {
+          const unstarted = !admissionTurn(latest.current.turnStarts?.() ?? [], admission).started
+
+          if ((state === 'terminal' || state === 'unknown') && unstarted && delegationRef.current === delegationId) {
+            handOver()
+            refreshStatus()
+          }
+        })
+    }
+
     const tick = () => {
       if (sessionRef.current !== session || delegationRef.current !== delegationId) {
         return
@@ -1249,16 +1280,16 @@ export function useVoiceLiveConversation({
 
       const now = Date.now()
       // This delegation's own turn: its reply window, and over once any later admission's turn began.
-      const starts = latest.current.turnStarts?.()
       const admission = activeAdmissionRef.current
+      // An ack naming no admission is a legacy gateway's: its reply is read as before.
+      const starts = admission === null ? undefined : latest.current.turnStarts?.()
       const { over, started, window: turn } = admissionTurn(starts ?? [], admission)
 
       if (starts && !started) {
-        // Nothing to read until its own admission's turn has started; accepted with no admission to
-        // follow, nothing of it can be read at all (its answer is in the chat).
-        if (admission === null) {
-          handOver()
-          refreshStatus()
+        // Nothing to read until its own admission's turn has started; one the owner ended unstarted
+        // (cancelled elsewhere) lets the call go.
+        if (admission) {
+          releaseIfEnded(admission)
         }
 
         return

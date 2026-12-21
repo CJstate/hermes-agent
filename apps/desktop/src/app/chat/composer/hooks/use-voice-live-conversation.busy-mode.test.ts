@@ -163,20 +163,29 @@ describe('Live voice: each queued request is its own owner admission', () => {
 
   /** A call in a fake chat: the owner's turn starts by admission (what `turnAdmissionId` and
    *  `turnAnchorId` record live), real reply windows and collection. */
-  async function admissionChat({ refuse = [] as string[], held = [] as string[] } = {}) {
+  async function admissionChat({
+    held = [] as string[],
+    refuse = [] as string[],
+    untracked = [] as string[]
+  } = {}) {
     const continuesTurn = (message: ChatMessage) => message.voiceAside === true
     const chat = { messages: [] as ChatMessage[], spoken: null as null | string, starts: [] as TurnStart[] }
     const onInterrupt = vi.fn()
     // The chat's `prompt.cancel`; a chat switch gives the hook another one.
     const cancels = { current: vi.fn<(admissionId: string) => Promise<unknown> | void>() }
     const cancelAdmission = cancels.current
+    // Each admission's receipt status (`prompt.receipt`); queued unless set.
+    const receipts = new Map<string, string>()
+    const admissionStatus = vi.fn(async (admission: string) => receipts.get(admission) ?? 'queued')
     // Acks held back (`held`) until `ack(name)`.
     const acks = new Map<string, () => void>()
 
     // Each spoken request is admitted as `adm-<request's first word>`, or refused.
     const onSubmit = vi.fn((text: string): LiveAdmission | Promise<LiveAdmission> => {
       const name = text.split(' ')[0].toLowerCase()
-      const admitted: LiveAdmission = refuse.includes(name) ? false : { admissionId: `adm-${name}` }
+      const admitted: LiveAdmission = refuse.includes(name)
+        ? false
+        : { admissionId: untracked.includes(name) ? null : `adm-${name}` }
 
       return held.includes(name) ? new Promise(resolve => acks.set(name, () => resolve(admitted))) : admitted
     })
@@ -185,6 +194,7 @@ describe('Live voice: each queued request is its own owner admission', () => {
       ({ busy }: { busy: boolean }) =>
         useVoiceLiveConversation({
           busy,
+          admissionStatus,
           busyInputMode: 'queue',
           cancelAdmission: cancels.current,
           consumePendingResponse: turn => {
@@ -235,11 +245,11 @@ describe('Live voice: each queued request is its own owner admission', () => {
         await Promise.resolve()
       })
 
-    return { ack, cancelAdmission, cancels, chat, hook, idle, onInterrupt, onSubmit, push, said, say, speaking, start, wait }
+    return { ack, cancelAdmission, cancels, chat, hook, idle, receipts, onInterrupt, onSubmit, push, said, say, speaking, start, wait }
   }
 
   /** Voice A (`Run the slow build`) handed off and running. */
-  async function runningA(options?: { held?: string[]; refuse?: string[] }) {
+  async function runningA(options?: { held?: string[]; refuse?: string[]; untracked?: string[] }) {
     const chat = await admissionChat(options)
     await chat.say('del-1', 'Run the slow build')
     chat.start('adm-run', 'u-a', 'Run the slow build')
@@ -530,5 +540,48 @@ describe('Live voice: each queued request is its own owner admission', () => {
     await wait(4_000)
 
     expect(said('del-1')).not.toContain('typed reply')
+  })
+
+  // An ack naming no admission is a legacy gateway's: the reply is read and said as before, and a
+  // spoken cancel still stops the turn.
+  it('a request with no admission to follow keeps the legacy reply and cancel', async () => {
+    const chat = await admissionChat({ untracked: ['run'] })
+    await chat.say('del-1', 'Run the slow build')
+    chat.push('u-a', 'user', 'Run the slow build')
+    chat.hook.rerender({ busy: true })
+    await chat.wait(500)
+    chat.push('a-1', 'assistant', 'The build passed.')
+    chat.idle()
+    await chat.wait(4_000)
+
+    expect(chat.said('del-1')).toContain('The build passed.')
+
+    await chat.say('del-2', 'Run the slow build again')
+    chat.hook.rerender({ busy: true })
+    await chat.wait(500)
+    await chat.say('del-3', 'Cancel that', 'cancel')
+
+    expect(chat.onInterrupt).toHaveBeenCalledTimes(1)
+  })
+
+  // The running request's admission ended without starting (cancelled from the queue panel): the
+  // call lets it go, and a waiting request still takes over when its own turn starts.
+  it('a running request whose admission ended unstarted lets the call go', async () => {
+    const chat = await admissionChat()
+    await chat.say('del-1', 'Run the slow build')
+    await chat.say('del-2', 'And also run the linter')
+    chat.receipts.set('adm-run', 'terminal')
+    await chat.wait(3_000)
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    chat.start('adm-and', 'u-b', 'And also run the linter')
+    await chat.wait(500)
+    chat.push('b-1', 'assistant', 'The linter is clean.')
+    chat.idle()
+    await chat.wait(5_000)
+
+    expect(chat.said('del-2')).toContain('The linter is clean.')
   })
 })

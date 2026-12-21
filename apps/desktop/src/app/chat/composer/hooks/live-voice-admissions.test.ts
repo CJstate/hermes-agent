@@ -4,7 +4,14 @@ import type { ClientSessionState } from '@/app/types'
 import type { ChatMessage } from '@/lib/chat-messages'
 import { $sessionStates } from '@/store/session-states'
 
-import { admissionTurn, inTurnWindow, type TurnStart, watchTurnStarts } from './live-voice-admissions'
+import {
+  admissionTurn,
+  inTurnWindow,
+  neededFrom,
+  pruneTurnStarts,
+  type TurnStart,
+  watchTurnStarts
+} from './live-voice-admissions'
 
 const state = (turnAnchorAdmissionId: null | string, turnAnchorId: null | string, turnAdmissionId = turnAnchorAdmissionId) =>
   ({ messages: [], turnAdmissionId, turnAnchorAdmissionId, turnAnchorId }) as unknown as ClientSessionState
@@ -65,5 +72,20 @@ describe('watchTurnStarts', () => {
     const reread = [row('m1', 'user', 1), row('m2', 'assistant', 2), row('m3', 'user', 3), row('m4', 'assistant', 4)]
     expect(inTurnWindow(reread, window).map(m => m.id)).toEqual(['m2'])
     expect(inTurnWindow(reread, { after: { id: 'gone' }, through: null })).toEqual([])
+  })
+
+  // A request's own start (and every later one) is kept; one not started yet keeps every start
+  // after the newest it was sent behind; nothing outstanding keeps only the newest.
+  it('prunes only starts no outstanding request needs', () => {
+    const start = (admissionId: string): TurnStart => ({ admissionId, anchor: { id: admissionId } })
+    const [a, b, c, d] = ['adm-a', 'adm-b', 'adm-c', 'adm-d'].map(start)
+    const starts = [a, b, c, d]
+    pruneTurnStarts(starts, [neededFrom(starts, 'adm-c', a), neededFrom(starts, undefined, b)])
+
+    expect(starts).toEqual([c, d])
+
+    pruneTurnStarts(starts, [])
+
+    expect(starts).toEqual([d])
   })
 })

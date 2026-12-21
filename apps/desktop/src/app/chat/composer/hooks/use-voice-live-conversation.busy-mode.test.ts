@@ -17,6 +17,8 @@ import { useVoiceLiveConversation } from './use-voice-live-conversation'
 const transport = vi.hoisted(() => ({
   dropped: 0,
   handlers: [] as VoiceLiveHandlers[],
+  // What reached the voice as notes (`think`): progress and finished notes.
+  notes: [] as [null | string, string][],
   speak: [] as [null | string, string][]
 }))
 
@@ -31,7 +33,7 @@ vi.mock('@/lib/gemini-live', () => ({
     sessionId: null | string = null
     setMuted = vi.fn()
     speak = vi.fn((id: null | string, text: string) => transport.speak.push([id, text]))
-    think = vi.fn()
+    think = vi.fn((id: null | string, text: string) => transport.notes.push([id, text]))
     wrapUp = vi.fn()
     contextWindow = () => []
 
@@ -47,6 +49,7 @@ describe('Live voice: busy_input_mode keeps a running turn for a newer request',
   beforeEach(() => {
     transport.handlers.length = 0
     transport.speak.length = 0
+    transport.notes.length = 0
   })
   afterEach(cleanup)
 
@@ -158,6 +161,7 @@ describe('Live voice: each queued request is its own owner admission', () => {
   beforeEach(() => {
     transport.handlers.length = 0
     transport.speak.length = 0
+    transport.notes.length = 0
   })
   afterEach(cleanup)
 
@@ -171,6 +175,8 @@ describe('Live voice: each queued request is its own owner admission', () => {
     untracked = [] as string[]
   } = {}) {
     const continuesTurn = (message: ChatMessage) => message.voiceAside === true
+    // The running turn's commentary: what the newest message says.
+    const commentary = (message: ChatMessage | undefined) => (message?.parts[0] as undefined | { text: string })?.text
     const chat = { messages: [] as ChatMessage[], spoken: null as null | string, starts: [] as TurnStart[] }
     const onInterrupt = vi.fn()
     // The chat's `prompt.cancel`; a chat switch gives the hook another one.
@@ -195,7 +201,7 @@ describe('Live voice: each queued request is its own owner admission', () => {
     const acks = new Map<string, () => void>()
 
     // Each spoken request is admitted as `adm-<request's first word>`, or refused.
-    const onSubmit = vi.fn((text: string): LiveAdmission | Promise<LiveAdmission> => {
+    const onSubmit = vi.fn((text: string, _context?: string): LiveAdmission | Promise<LiveAdmission> => {
       const name = text.split(' ')[0].toLowerCase()
       const admitted: LiveAdmission = refuse.includes(name)
         ? false
@@ -221,6 +227,7 @@ describe('Live voice: each queued request is its own owner admission', () => {
           onSubmit,
           pendingResponse: turn => collectUnspokenTurnSpeech(inTurnWindow(chat.messages, turn), chat.spoken, continuesTurn),
           seedHistory: () => [],
+          turnProgress: () => ({ commentary: commentary(chat.messages.at(-1)), stepsDone: 0, tool: null }),
           turnStarts: () => chat.starts
         }),
       { initialProps: { busy: false } }
@@ -261,7 +268,7 @@ describe('Live voice: each queued request is its own owner admission', () => {
         await Promise.resolve()
       })
 
-    return { ack, cancelAdmission, cancels, chat, hook, idle, receiptGate, receipts, onInterrupt, onSubmit, push, said, say, speaking, start, wait }
+    return { ack, cancelAdmission, cancels, chat, handlersNow, hook, idle, receiptGate, receipts, onInterrupt, onSubmit, push, said, say, speaking, start, wait }
   }
 
   /** Voice A (`Run the slow build`) handed off and running. */
@@ -682,5 +689,84 @@ describe('Live voice: each queued request is its own owner admission', () => {
 
     expect(onSubmit).toHaveBeenCalledTimes(2)
     expect(onSubmit).toHaveBeenLastCalledWith('And also run the linter', expect.any(String))
+  })
+
+  // A hang-up, or a cancel, between a hand-off and its deferred steer: the steer is never sent;
+  // a hang-up while an aside is judged submits nothing either.
+  it.each(['hang-up', 'cancel'] as const)('a %s before the deferred steer sends nothing', async stop => {
+    const onSteer = vi.fn(async () => true)
+    const { handlersNow, hook, onSubmit } = await runningA({ busyInputMode: 'steer', onSteer })
+    await act(async () => {
+      const handlers = handlersNow()
+      void handlers.onDelegation('del-2', [], { action: 'ask', request: 'And run the linter' })
+      await (stop === 'hang-up' ? hook.result.current.end() : handlers.onDelegation('del-3', [], { action: 'cancel' }))
+    })
+
+    expect(onSteer).not.toHaveBeenCalled()
+    expect(onSubmit).toHaveBeenCalledTimes(1)
+  })
+
+  it('a hang-up while an aside is judged submits nothing', async () => {
+    const { handlersNow, hook, onSubmit } = await runningA()
+    await act(async () => {
+      void handlersNow().onDelegation('del-2', [], {
+        action: 'aside',
+        request: 'Actually please also run the linter and report those results'
+      })
+      await hook.result.current.end()
+    })
+
+    expect(onSubmit).toHaveBeenCalledTimes(1)
+  })
+
+  // A finished typed reply is never the next voice request's "not heard yet" context, and a typed
+  // turn's commentary never reaches the voice as a note while a voice answer holds the call.
+  it('a finished typed reply is never the next voice request\'s context', async () => {
+    const typed = await admissionChat()
+    typed.start('adm-typed', 'u-t', 'Summarise the log')
+    typed.push('t-1', 'assistant', 'The typed reply.')
+    typed.idle()
+    await typed.wait(2_000)
+    await typed.say('del-1', 'Run the slow build')
+
+    expect(typed.onSubmit.mock.calls[0][1]).not.toContain('The typed reply.')
+  })
+
+  it('a typed turn\'s commentary never reaches the voice while a voice answer holds the call', async () => {
+    const { push, speaking, start, wait } = await runningA()
+    speaking(true)
+    push('a-1', 'assistant', 'The build passed.')
+    start('adm-typed', 'u-t', 'Summarise the log')
+    push('t-1', 'assistant', 'Typed only commentary.')
+    await wait(3_000)
+
+    expect(JSON.stringify(transport.notes)).not.toContain('Typed only commentary.')
+  })
+
+  // The recorded turn starts stay bounded: once no request needs them, settled starts are dropped
+  // (a running request keeps its own start and the next one, its window's end).
+  it('settled turn starts are pruned', async () => {
+    const { chat, idle, push, said, say, start, wait } = await runningA()
+    push('a-1', 'assistant', 'The build passed.')
+
+    for (const n of [1, 2, 3]) {
+      start(`adm-typed-${n}`, `u-t${n}`, `Typed ${n}`)
+      push(`t-${n}`, 'assistant', `Typed answer ${n}.`)
+    }
+
+    idle()
+    await wait(5_000)
+
+    expect(said('del-1')).toContain('The build passed.')
+    expect(chat.starts.length).toBeLessThanOrEqual(1)
+
+    await say('del-2', 'Then deploy it')
+    start('adm-then', 'u-c', 'Then deploy it')
+    push('c-1', 'assistant', 'Deployed.')
+    idle()
+    await wait(5_000)
+
+    expect(said('del-2')).toContain('Deployed.')
+    expect(chat.starts.map(entry => entry.admissionId)).toEqual(['adm-then'])
   })
 })

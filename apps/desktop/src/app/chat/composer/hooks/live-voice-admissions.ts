@@ -88,6 +88,33 @@ export function inTurnWindow(messages: ChatMessage[], window: TurnWindow | undef
   return messages.slice(after + 1, Math.min(end, messages.length))
 }
 
+/** The earliest start a request may still need: its own once recorded, else any recorded after
+ *  `after` (the newest start when it was sent; none then, or one since pruned: all of them). */
+export function neededFrom(
+  starts: readonly TurnStart[],
+  admission: null | string | undefined,
+  after: null | TurnStart | undefined
+): number {
+  const own = admission ? starts.findIndex(start => start.admissionId === admission) : -1
+
+  if (own >= 0) {
+    return own
+  }
+
+  return after ? starts.indexOf(after) + 1 : 0
+}
+
+/** Drop the starts no outstanding request needs (`needed`: each one's `neededFrom`). A request's
+ *  own start and every later one (its window's end) stay; with none outstanding only the newest
+ *  does. */
+export function pruneTurnStarts(starts: TurnStart[], needed: readonly number[]): void {
+  const keepFrom = needed.length ? Math.min(...needed) : starts.length - 1
+
+  if (keepFrom > 0) {
+    starts.splice(0, keepFrom)
+  }
+}
+
 /** Record every turn start of runtime session `sessionId` into `starts` until the returned stop,
  *  beginning with the one already stamped (a fresh draft's chat gets its id after its first send,
  *  whose start may land before this watch attaches). */

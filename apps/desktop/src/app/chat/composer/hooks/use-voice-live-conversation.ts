@@ -27,7 +27,14 @@ import type { VoiceSpokenLineSink } from '@/store/voice-spoken-lines'
 import { useComposerScope } from '../scope'
 
 import { createLiveMicFeed, type LiveMicFeed } from './live-mic-feed'
-import { admissionTurn, type LiveAdmission, type TurnStart, type TurnWindow } from './live-voice-admissions'
+import {
+  admissionTurn,
+  type LiveAdmission,
+  neededFrom,
+  pruneTurnStarts,
+  type TurnStart,
+  type TurnWindow
+} from './live-voice-admissions'
 import { LiveAskedCard } from './live-voice-asked-card'
 import { LiveVoiceCaptions } from './live-voice-captions'
 import { LiveVoiceCorrections, type PendingVoiceResponse } from './live-voice-corrections'
@@ -92,8 +99,9 @@ interface VoiceLiveConversationOptions {
   consumePendingResponse: (turn?: TurnWindow) => void
   /** The session's turn starts since the call began, by owner admission (live-voice-admissions.ts).
    *  With it a request made while a turn runs (busy_input_mode steer/queue) waits for its own
-   *  admission to start, and each delegation's reply is its own turn. Absent: it takes over at once. */
-  turnStarts?: () => readonly TurnStart[]
+   *  admission to start, and each delegation's reply is its own turn. Absent: it takes over at once.
+   *  The hook prunes the starts no running or waiting request needs any more. */
+  turnStarts?: () => TurnStart[]
   /** The owner's receipt status of an admission (`prompt.receipt`): a queued one that ended unstarted. */
   admissionStatus?: (admissionId: string) => Promise<null | string>
   /** Retire a waiting admission on the owner (`prompt.cancel`): a spoken cancel drops what waits too. */
@@ -113,6 +121,8 @@ interface QueuedDelegation {
   admission?: string
   /** A spoken cancel dropped it before its ack came back. */
   cancelled?: boolean
+  /** The newest turn start when it was sent: its own start can only come after it (pruning keeps those). */
+  after?: null | TurnStart
   /** `prompt.cancel` bound to the chat it was submitted in (the call may be on another by then). */
   cancel?: (admissionId: string) => Promise<unknown> | void
   id: string
@@ -148,6 +158,10 @@ export function liveEndedMessage(
 
   return usageSeconds != null ? `${text} (${Math.round(usageSeconds)}s)` : text
 }
+
+
+/** A stop phrase with nothing after it (or nothing at all). */
+const isBareStop = (prompt: string) => !prompt || isVoiceStopCommand(prompt)
 
 /**
  * Live voice conversation engine (GPT-Live, Grok Voice or Gemini Live, from
@@ -400,9 +414,20 @@ export function useVoiceLiveConversation({
   /** The sentences of a FINISHED answer the voice never got to say (it waited for quiet). A running
    *  turn's partial answer is not a result and does not count. */
   const unheardFinishedAnswer = useCallback((): string[] => {
-    const response = corrections.speakable(latest.current.pendingResponse())
+    // Only the voice request still holding the call, from its own admission's turn: a typed turn's
+    // reply is never the next request's context. A legacy gateway (no admissions) reads as before.
+    const starts = latest.current.turnStarts?.()
+    // A running request whose ack named no admission is a legacy gateway's.
+    const legacy = !starts || (delegationRef.current !== null && activeAdmissionRef.current === null)
+    const own = legacy ? null : admissionTurn(starts ?? [], activeAdmissionRef.current)
 
-    if (!response || response.pending || busyRef.current) {
+    if (own && (!delegationRef.current || !own.started)) {
+      return []
+    }
+
+    const response = corrections.speakable(latest.current.pendingResponse(own?.window))
+
+    if (!response || response.pending || (busyRef.current && !own?.over)) {
       return []
     }
 
@@ -434,6 +459,18 @@ export function useVoiceLiveConversation({
 
   /** A waiting request whose admission's turn has started takes the call over once no delegation
    *  holds it. The answer before it may still be playing: only the sentence ledger starts over. */
+  /** Keep the turn starts bounded: drop the ones no running or waiting request still needs. */
+  const pruneStarts = useCallback(() => {
+    const starts = latest.current.turnStarts?.()
+
+    if (!starts) {
+      return
+    }
+
+    const outstanding = [activeEntryRef.current, ...queuedRef.current].filter(entry => entry !== null)
+    pruneTurnStarts(starts, outstanding.map(entry => neededFrom(starts, entry.admission, entry.after)))
+  }, [])
+
   const promoteStarted = useCallback(() => {
     const starts = latest.current.turnStarts?.() ?? []
     const index = queuedRef.current.findIndex(entry => admissionTurn(starts, entry.admission).started)
@@ -628,7 +665,8 @@ export function useVoiceLiveConversation({
       // the turn it corrected still holds the call: one that finished meanwhile still gets its fresh
       // request, so the words are never lost.
       void Promise.resolve()
-        .then(() => steer(prompt))
+        // Deferred a tick: a hang-up or a cancel in between means it is never sent.
+        .then(() => (delegationGenRef.current === generation && stillOwns(session) ? steer(prompt) : undefined))
         .then(
           accepted => {
             if (delegationGenRef.current === generation && accepted === false && stillOwns(session)) {
@@ -836,13 +874,18 @@ export function useVoiceLiveConversation({
           utteranceTimerRef.current = null
           const utterance = userUtteranceRef.current
           userUtteranceRef.current = ''
+
+          if (!stillOwns(session)) {
+            return
+          }
+
           void askedCard.claim(utteranceIdRef.current, utterance)
 
-          if (sessionRef.current === session && isVoiceStopCommand(utterance)) {
+          if (isVoiceStopCommand(utterance)) {
             stopTimerRef.current = window.setTimeout(() => {
               stopTimerRef.current = null
 
-              if (sessionRef.current === session) {
+              if (stillOwns(session)) {
                 void end()
                 latest.current.onStopWord?.()
               }
@@ -910,7 +953,8 @@ export function useVoiceLiveConversation({
               !(await asideForTask(utterance, options.request ?? ''))
             : notForHermes(heardPrompt, options?.action)
 
-        if (ignored) {
+        // The aside judgement may have awaited: a call that ended meanwhile takes nothing more.
+        if (ignored || !stillOwns(session)) {
           // The voice answers a status question itself: those words are handled, never the next
           // request's. An aside that is not about the task may be half of a new request, so it stays.
           if (options?.action !== 'aside') {
@@ -965,11 +1009,12 @@ export function useVoiceLiveConversation({
           reread = delegationPrompt(session.contextWindow(), owned)
         }
 
-        const voiceContext = `${reread?.context ?? heard.context}${restatement}`
+        const source = reread ?? heard
+        const voiceContext = `${source.context}${restatement}`
         const prompt = reread ? reread.prompt : heardPrompt
-        delegatedThroughRef.current = (reread ?? heard).through
+        delegatedThroughRef.current = source.through
 
-        if (stopOnly && (!prompt || isVoiceStopCommand(prompt))) {
+        if (stopOnly && isBareStop(prompt)) {
           void end()
           latest.current.onStopWord?.()
 
@@ -990,7 +1035,9 @@ export function useVoiceLiveConversation({
             void latest.current.onInterrupt?.()
           }
 
+          pruneStarts()
           const unheard = unheardFinishedAnswer()
+          const after = latest.current.turnStarts?.().at(-1) ?? null
           const turnContext = unheard.length ? `${voiceContext}\n${unheardAnswerContext(unheard)}` : voiceContext
 
           // While a turn runs, a delegation still holds the call or requests wait, this request waits
@@ -998,7 +1045,7 @@ export function useVoiceLiveConversation({
           const waits = busyRef.current || delegationRef.current !== null || queuedRef.current.length > 0
 
           if (keepsTurn && waits && latest.current.turnStarts) {
-            const entry: QueuedDelegation = { cancel: latest.current.cancelAdmission, id: delegationId, request }
+            const entry: QueuedDelegation = { after, cancel: latest.current.cancelAdmission, id: delegationId, request }
             const leave = () => {
               queuedRef.current = queuedRef.current.filter(queued => queued !== entry)
               refreshStatus()
@@ -1038,7 +1085,7 @@ export function useVoiceLiveConversation({
 
           setDelegation(delegationId)
           activeAdmissionRef.current = undefined
-          const own: QueuedDelegation = { cancel: latest.current.cancelAdmission, id: delegationId, request }
+          const own: QueuedDelegation = { after, cancel: latest.current.cancelAdmission, id: delegationId, request }
           activeEntryRef.current = own
           corrections.requestSuperseded(superseded)
           runningRequestRef.current = request
@@ -1071,6 +1118,7 @@ export function useVoiceLiveConversation({
             } else {
               // An ack naming no admission (or a caller that returns none) is a legacy gateway's.
               activeAdmissionRef.current = admitted ? admitted.admissionId : null
+              own.admission = activeAdmissionRef.current ?? undefined
             }
           }, error => {
             notifyError(error, voiceCopy.liveDelegationFailed)
@@ -1155,6 +1203,7 @@ export function useVoiceLiveConversation({
     cancelWaiting,
     corrections,
     promoteStarted,
+    pruneStarts,
     retireWaiting,
     stillOwns,
     end,
@@ -1244,6 +1293,21 @@ export function useVoiceLiveConversation({
       }
     }
 
+    /** Progress, cards and waiting lines describe the running turn: only while that is this request's
+     *  own (`over`: a later admission's turn, a typed one, is not the voice's to report). */
+    const reportWhileRunning = (over: boolean, response: null | PendingVoiceResponse, now: number) => {
+      if (over) {
+        return
+      }
+
+      // A complete answer has its finished note (driveReply): a running note sent now would replace it.
+      if (!response || response.pending || busyRef.current) {
+        sendProgressNote()
+      }
+
+      speakWhileWaiting(now, Boolean(response))
+    }
+
     /** Hand the reply's unsaid sentences over when the floor allows; true once the turn is settled. */
     const driveReply = (
       response: PendingVoiceResponse,
@@ -1302,6 +1366,7 @@ export function useVoiceLiveConversation({
     const handOver = () => {
       setDelegation(null)
       promoteStarted()
+      pruneStarts()
     }
 
     /** The running request's admission, read from its receipt while nothing runs: ended without
@@ -1366,12 +1431,7 @@ export function useVoiceLiveConversation({
         steps: latest.current.turnProgress?.()?.stepsDone
       })
 
-      // A complete answer has its finished note (driveReply): a running note sent now would replace it.
-      if (!response || response.pending || busyRef.current) {
-        sendProgressNote()
-      }
-
-      speakWhileWaiting(now, Boolean(response))
+      reportWhileRunning(over, response, now)
 
       if (response) {
         if (driveReply(response, now, idleSettled, over, turn)) {
@@ -1416,6 +1476,7 @@ export function useVoiceLiveConversation({
     finishedNote,
     ledger,
     promoteStarted,
+    pruneStarts,
     refreshStatus,
     setDelegation,
     stillOwns,

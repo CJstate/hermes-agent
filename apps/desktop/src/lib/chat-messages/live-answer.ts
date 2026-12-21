@@ -55,7 +55,7 @@ export function toolOpen(parts: ChatMessagePart[]): boolean {
 }
 
 /** The parts' text for speech: a tool call or a different stored row between two text parts is a
- *  paragraph break. A turn re-read from its stored rows folds them into one bubble whose display text
+ *  paragraph break (reasoning between them is not: the stored row rebuilds that text as one part). A turn re-read from its stored rows folds them into one bubble whose display text
  *  runs them together ("step 1.Working on step 2."), which would read as new sentences. */
 export function speechPartsText(parts: ChatMessagePart[]): string {
   let text = ''
@@ -64,7 +64,8 @@ export function speechPartsText(parts: ChatMessagePart[]): string {
 
   for (const part of parts) {
     if (part.type !== 'text') {
-      broken = true
+      // A tool call is a response boundary; reasoning can sit inside one public sentence.
+      broken ||= part.type === 'tool-call'
 
       continue
     }

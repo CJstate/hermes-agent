@@ -1649,6 +1649,13 @@ describe('collectUnspokenTurnSpeech', () => {
     expect(collectUnspokenTurnSpeech(folded, null, undefined, { answerOnly: true })?.text).toBe(
       'Working on step 1.\n\nWorking on step 2.'
     )
+    // Reasoning streamed inside one sentence does not split it (its stored row is one text part).
+    const thought = {
+      id: 'a1',
+      parts: [{ text: 'It is', type: 'text' }, { text: 'checking', type: 'reasoning' }, { text: ' open.', type: 'text' }],
+      role: 'assistant'
+    } as ChatMessage
+    expect(collectUnspokenTurnSpeech([user('u1', 'open?'), thought], null, undefined, { answerOnly: true })?.text).toBe('It is open.')
   })
 
   // display_metadata.voice_aside is not in the typed TimelineDisplayMetadata union: hydration reads it

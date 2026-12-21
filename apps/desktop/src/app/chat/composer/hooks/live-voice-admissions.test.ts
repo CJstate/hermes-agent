@@ -1,12 +1,13 @@
 import { describe, expect, it } from 'vitest'
 
 import type { ClientSessionState } from '@/app/types'
+import type { ChatMessage } from '@/lib/chat-messages'
 import { $sessionStates } from '@/store/session-states'
 
-import { admissionTurn, type TurnStart, watchTurnStarts } from './live-voice-admissions'
+import { admissionTurn, inTurnWindow, type TurnStart, watchTurnStarts } from './live-voice-admissions'
 
 const state = (turnAnchorAdmissionId: null | string, turnAnchorId: null | string, turnAdmissionId = turnAnchorAdmissionId) =>
-  ({ turnAdmissionId, turnAnchorAdmissionId, turnAnchorId }) as unknown as ClientSessionState
+  ({ messages: [], turnAdmissionId, turnAnchorAdmissionId, turnAnchorId }) as unknown as ClientSessionState
 
 // `message.start` sets `turnAnchorId` and the admission stamped on it in one update
 // (use-message-stream/gateway-event/message-stream.ts). Another stamped frame of the next admission
@@ -25,10 +26,14 @@ describe('watchTurnStarts', () => {
     $sessionStates.set({ s1: state('adm-c', 'b-1') })
 
     expect(starts).toEqual([
-      { admissionId: 'adm-a', anchorId: 'u-a' },
-      { admissionId: 'adm-b', anchorId: 'a-1' }
+      { admissionId: 'adm-a', anchor: { id: 'u-a' } },
+      { admissionId: 'adm-b', anchor: { id: 'a-1' } }
     ])
-    expect(admissionTurn(starts, 'adm-a')).toEqual({ over: true, started: true, window: { after: 'u-a', through: 'a-1' } })
+    expect(admissionTurn(starts, 'adm-a')).toEqual({
+      over: true,
+      started: true,
+      window: { after: { id: 'u-a' }, through: { id: 'a-1' } }
+    })
     expect(admissionTurn(starts, 'adm-c')).toEqual({ over: false, started: false })
   })
 
@@ -42,8 +47,23 @@ describe('watchTurnStarts', () => {
     stop()
 
     expect(starts).toEqual([
-      { admissionId: 'adm-a', anchorId: 'u-a' },
-      { admissionId: 'adm-b', anchorId: 'a-1' }
+      { admissionId: 'adm-a', anchor: { id: 'u-a' } },
+      { admissionId: 'adm-b', anchor: { id: 'a-1' } }
     ])
+  })
+
+  // A boundary re-found by its durable row after the chat was re-read; one found neither way bounds
+  // nothing rather than everything.
+  it('re-finds an anchor by its row, and a lost one yields nothing', () => {
+    const row = (id: string, role: 'assistant' | 'user', rowId?: number) =>
+      ({ id, parts: [], role, ...(rowId !== undefined && { rowId }) }) as unknown as ChatMessage
+    const window = { after: { id: 'u-a' }, through: { id: 'u-b' } }
+    const live = [row('u-a', 'user', 1), row('a-1', 'assistant', 2), row('u-b', 'user', 3), row('b-1', 'assistant', 4)]
+
+    expect(inTurnWindow(live, window).map(m => m.id)).toEqual(['a-1'])
+
+    const reread = [row('m1', 'user', 1), row('m2', 'assistant', 2), row('m3', 'user', 3), row('m4', 'assistant', 4)]
+    expect(inTurnWindow(reread, window).map(m => m.id)).toEqual(['m2'])
+    expect(inTurnWindow(reread, { after: { id: 'gone' }, through: null })).toEqual([])
   })
 })

@@ -241,6 +241,9 @@ export function useVoiceLiveConversation({
   const queuedRef = useRef<QueuedDelegation[]>([])
   // The running delegation's admission (undefined: not acked yet; null: untracked).
   const activeAdmissionRef = useRef<null | string | undefined>(null)
+  // The running delegation as a request of its own: its chat's `prompt.cancel`, and whether a spoken
+  // cancel came before its ack (then it is retired when the ack names it).
+  const activeEntryRef = useRef<null | QueuedDelegation>(null)
   const receiptCheckedAtRef = useRef(0)
   // The sentences of this delegation's reply already handed to the voice (lib/voice-live-reply.ts).
   const ledgerRef = useRef<null | SpokenLedger>(null)
@@ -426,6 +429,7 @@ export function useVoiceLiveConversation({
     const [next] = queuedRef.current.splice(index, 1)
     setDelegation(next.id)
     activeAdmissionRef.current = next.admission
+    activeEntryRef.current = next
     runningRequestRef.current = next.request
     ledger.clear()
     progressNoteRef.current = null
@@ -499,6 +503,40 @@ export function useVoiceLiveConversation({
     }
 
     queuedRef.current = []
+  }, [retireWaiting])
+
+  /** "Cancel that" for the running voice request: only what its own admission produced. A legacy
+   *  gateway (no admissions) interrupts as before. With admissions: its turn running is interrupted;
+   *  still queued on the owner it is retired; not acked yet, it is retired when the ack names it; a
+   *  turn that is not the voice's (a typed one) is never touched. */
+  const cancelRunning = useCallback(() => {
+    const starts = latest.current.turnStarts?.()
+    const own = activeEntryRef.current
+    const admission = activeAdmissionRef.current
+
+    if (!starts) {
+      void latest.current.onInterrupt?.()
+
+      return
+    }
+
+    if (!delegationRef.current || !own || own.id !== delegationRef.current || admission === null) {
+      return
+    }
+
+    if (admission === undefined) {
+      own.cancelled = true
+
+      return
+    }
+
+    const turn = admissionTurn(starts, admission)
+
+    if (!turn.started) {
+      retireWaiting(own, admission)
+    } else if (!turn.over && busyRef.current) {
+      void latest.current.onInterrupt?.()
+    }
   }, [retireWaiting])
 
   const end = useCallback(async () => {
@@ -591,9 +629,11 @@ export function useVoiceLiveConversation({
       // Gemini can send one hand-off twice, ~1 s apart: the same request again is the turn
       // already running (its tool call was answered as working), never a newer request that
       // supersedes and fails it.
+      // A request already waiting is the same request, whatever holds the call (a typed turn, too).
       const queued = queuedRef.current.some(entry => entry.request === request)
+      const running = delegationRef.current !== null && request === runningRequestRef.current
 
-      if (action === 'ask' && request !== null && delegationRef.current && (request === runningRequestRef.current || queued)) {
+      if (action === 'ask' && request !== null && (queued || running)) {
         // Not a newer request: a pending steer's refusal fallback still belongs to the original.
         if (delegationGenRef.current === generation) {
           delegationGenRef.current -= 1
@@ -838,7 +878,7 @@ export function useVoiceLiveConversation({
         if (options?.action === 'cancel') {
           // "Cancel that" is taken: it never opens the next request.
           delegatedThroughRef.current = delegationPrompt(context, delegatedThroughRef.current).through
-          void latest.current.onInterrupt?.()
+          cancelRunning()
           cancelWaiting()
           setDelegation(null)
           forgetUnsaid()
@@ -948,6 +988,8 @@ export function useVoiceLiveConversation({
 
           setDelegation(delegationId)
           activeAdmissionRef.current = undefined
+          const own: QueuedDelegation = { cancel: latest.current.cancelAdmission, id: delegationId, request }
+          activeEntryRef.current = own
           corrections.requestSuperseded(superseded)
           runningRequestRef.current = request
           taskInCallRef.current = true
@@ -965,7 +1007,10 @@ export function useVoiceLiveConversation({
           latest.current.consumePendingResponse()
           refreshStatus()
           void Promise.resolve(latest.current.onSubmit(prompt, turnContext)).then(admitted => {
-            if (delegationRef.current === delegationId) {
+            if (own.cancelled && admitted && admitted.admissionId) {
+              // A spoken cancel came before the ack: retire what it names.
+              retireWaiting(own, admitted.admissionId)
+            } else if (delegationRef.current === delegationId) {
               activeAdmissionRef.current = admitted ? admitted.admissionId : null
             }
           }, error => {
@@ -1044,6 +1089,7 @@ export function useVoiceLiveConversation({
     }
   }, [
     askedCard,
+    cancelRunning,
     cancelWaiting,
     corrections,
     retireWaiting,
@@ -1203,7 +1249,20 @@ export function useVoiceLiveConversation({
 
       const now = Date.now()
       // This delegation's own turn: its reply window, and over once any later admission's turn began.
-      const { over, window: turn } = admissionTurn(latest.current.turnStarts?.() ?? [], activeAdmissionRef.current)
+      const starts = latest.current.turnStarts?.()
+      const admission = activeAdmissionRef.current
+      const { over, started, window: turn } = admissionTurn(starts ?? [], admission)
+
+      if (starts && !started) {
+        // Nothing to read until its own admission's turn has started; accepted with no admission to
+        // follow, nothing of it can be read at all (its answer is in the chat).
+        if (admission === null) {
+          handOver()
+          refreshStatus()
+        }
+
+        return
+      }
 
       // Idle must hold for a moment before the turn counts as over: the first submit in a new chat
       // re-homes the draft onto its real session, and a steer seals the partial answer and restarts

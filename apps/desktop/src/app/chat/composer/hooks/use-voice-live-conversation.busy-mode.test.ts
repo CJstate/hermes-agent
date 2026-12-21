@@ -2,7 +2,7 @@
 import { act, cleanup, renderHook } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { type ChatMessage, collectUnspokenTurnSpeech } from '@/lib/chat-messages'
+import { type ChatMessage, collectUnspokenTurnSpeech, toChatMessages } from '@/lib/chat-messages'
 import type { VoiceLiveHandlers } from '@/lib/voice-live'
 import { $notifications, clearNotifications } from '@/store/notifications'
 
@@ -220,7 +220,7 @@ describe('Live voice: each queued request is its own owner admission', () => {
     /** The owner starts `admission`'s turn: its prompt row, then the stamped start. */
     const start = (admission: string, row: string, text: string) => {
       push(row, 'user', text)
-      chat.starts.push({ admissionId: admission, anchorId: row })
+      chat.starts.push({ admissionId: admission, anchor: { id: row } })
       hook.rerender({ busy: true })
     }
 
@@ -235,7 +235,7 @@ describe('Live voice: each queued request is its own owner admission', () => {
         await Promise.resolve()
       })
 
-    return { ack, cancelAdmission, cancels, hook, idle, onInterrupt, onSubmit, push, said, say, speaking, start, wait }
+    return { ack, cancelAdmission, cancels, chat, hook, idle, onInterrupt, onSubmit, push, said, say, speaking, start, wait }
   }
 
   /** Voice A (`Run the slow build`) handed off and running. */
@@ -466,5 +466,69 @@ describe('Live voice: each queued request is its own owner admission', () => {
     expect(said('del-2')).toContain('The linter is clean.')
     expect(said('del-2')).not.toContain('Deployed')
     expect(said('del-3')).toContain('Deployed.')
+  })
+
+  // Cancel with only a typed turn running and voice B waiting: B is retired, the typed turn (not
+  // the voice's) is never interrupted.
+  it('a spoken cancel never interrupts a typed turn', async () => {
+    const { cancelAdmission, onInterrupt, say, start } = await admissionChat()
+    start('adm-typed', 'u-t', 'Summarise the log')
+    await say('del-2', 'And also run the linter')
+    await say('del-3', 'Cancel that', 'cancel')
+
+    expect(cancelAdmission).toHaveBeenCalledExactlyOnceWith('adm-and')
+    expect(onInterrupt).not.toHaveBeenCalled()
+  })
+
+  // Gemini repeats B while a typed turn runs (no voice delegation holds the call): B is one request.
+  it('a repeated hand-off of a waiting request is submitted once', async () => {
+    const { onSubmit, say, start, wait } = await admissionChat()
+    start('adm-typed', 'u-t', 'Summarise the log')
+    await say('del-2', 'And also run the linter')
+    await wait(1_000)
+    await say('del-3', 'And also run the linter')
+
+    expect(onSubmit).toHaveBeenCalledTimes(1)
+  })
+
+  // A's ack arrives only after a typed turn answered: nothing is read for A before its own
+  // admission is known and has started.
+  it('nothing is read for a request before its admission is known', async () => {
+    const chat = await admissionChat({ held: ['run'] })
+    await chat.say('del-1', 'Run the slow build')
+    chat.push('u-a', 'user', 'Run the slow build')
+    chat.hook.rerender({ busy: true })
+    await chat.say('del-2', 'And also run the linter')
+    chat.start('adm-typed', 'u-t', 'Summarise the log')
+    chat.push('t-1', 'assistant', 'The typed reply.')
+    chat.idle()
+    await chat.wait(4_000)
+    await chat.ack('run')
+    await chat.wait(4_000)
+
+    expect(chat.said('del-1')).not.toContain('typed reply')
+  })
+
+  // The chat re-read from the transcript (new message ids) while A still holds the floor: A's
+  // window cannot be found by id and never widens to the whole chat.
+  it('a re-read transcript never widens a turn to the whole chat', async () => {
+    const { chat, idle, push, said, say, speaking, start, wait } = await runningA()
+    await say('del-2', 'And also run the linter')
+    speaking(true)
+    push('a-1', 'assistant', 'The build passed.')
+    start('adm-typed', 'u-t', 'Summarise the log')
+    push('t-1', 'assistant', 'The typed reply.')
+    chat.messages = toChatMessages(
+      chat.messages.map((message, index) => ({
+        content: (message.parts[0] as { text: string }).text,
+        id: index + 1,
+        role: message.role
+      })) as never
+    )
+    speaking(false)
+    idle()
+    await wait(4_000)
+
+    expect(said('del-1')).not.toContain('typed reply')
   })
 })

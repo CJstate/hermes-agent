@@ -8,8 +8,8 @@ import type { ChatMessagePart } from './types'
  * `answerOnly`). The answer is the text after the turn's last tool call, but a working note streams
  * in before the tool call it introduces, so running text is only handed once it is likely the
  * answer: every tool call the turn made has returned, and that text holds at least two sealed
- * sentences (a sentence end with more text after it). It is cut at its last sealed sentence, and the
- * reply's own hold (`replySentences`) keeps that newest sentence back too. A note of a further
+ * sentences (a sentence end with more text after it, or ending the text). It is cut after its last
+ * sealed sentence, and the reply's own hold (`replySentences`) keeps that newest sentence back. A note of a further
  * round can still leak, by up to its sealed sentences but the newest.
  */
 
@@ -20,7 +20,9 @@ export interface UnspokenAnswer {
   text: string
 }
 
-const SEALED_RE = new RegExp(`(?:[${SENTENCE_END_CHARS}]["'”’)\\]]*\\s+|\\n{2,})(?=\\S)`, 'g')
+// A sentence end with more text after it, or ending the text: a finished sentence is not held back
+// here (the reply's own hold keeps the newest one), only an unfinished tail is.
+const SEALED_RE = new RegExp(`[${SENTENCE_END_CHARS}]["'”’)\\]]*(?:\\s+(?=\\S)|\\s*$)|\\n{2,}(?=\\S)`, 'g')
 
 /** Where the text's last sealed sentence ends, and how many sealed sentences it holds. */
 function sealed(text: string): { count: number; end: number } {

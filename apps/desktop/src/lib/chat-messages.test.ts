@@ -1633,6 +1633,8 @@ describe('collectUnspokenTurnSpeech', () => {
     ]
     const streaming = { answerOnly: true, turnRunning: true }
     expect(collectUnspokenTurnSpeech(running('ok', `${answer} More`), null, undefined, streaming)?.text).toBe(answer)
+    // A finished last sentence is not held here: only the reply's single newest-sentence hold applies.
+    expect(collectUnspokenTurnSpeech(running('ok', answer), null, undefined, streaming)?.text).toBe(answer)
     expect(collectUnspokenTurnSpeech(running('ok', 'You have seven open tasks. Two'), null, undefined, streaming)).toBeNull()
     expect(collectUnspokenTurnSpeech(running(undefined, `${answer} More`), null, undefined, streaming)).toBeNull()
     const noTool = [user('u1', 'hi'), assistant('a1', 'Hello there. I am well. And')]

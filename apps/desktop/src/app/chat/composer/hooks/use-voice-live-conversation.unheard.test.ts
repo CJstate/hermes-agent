@@ -136,3 +136,89 @@ it('a finished answer the voice never started reading is offered once more, and 
     ['d2', 'It is open. Yes. Doors at nine.']
   ])
 })
+
+async function mountCall() {
+  const state = { reply: null as null | VoiceReply }
+  const hook = renderHook(({ busy }) =>
+    useVoiceLiveConversation({
+      busy,
+      consumePendingResponse: () => {
+        state.reply = null
+      },
+      enabled: true,
+      onSubmit: vi.fn(),
+      pendingResponse: () => state.reply,
+      seedHistory: () => []
+    }), { initialProps: { busy: false } }
+  )
+  const wait = (ms: number) => act(async () => {
+    await vi.advanceTimersByTimeAsync(ms)
+  })
+
+  await act(async () => {
+    await hook.result.current.start()
+  })
+  const handlers = transport.handlers.at(-1)!
+  const session = transport.sessions.at(-1)!
+  const said = (id: string) => session.speak.mock.calls.filter(([callId]) => callId === id)
+
+  /** A request whose finished answer `text` arrives after a moment of work. */
+  const answer = async (id: string, words: string, text: string, startMs: number) => {
+    act(() => {
+      void handlers.onDelegation(id, [{ endMs: startMs + 1, speaker: 'user', startMs, text: words }])
+    })
+    hook.rerender({ busy: true })
+    await wait(3_000)
+    state.reply = voiceReply(false, [`a-${startMs}`, text])
+    hook.rerender({ busy: false })
+    await wait(2_000)
+  }
+
+  return { answer, handlers, said, wait }
+}
+
+it('a retry waiting for quiet is dropped once the original reading starts late, by audio or by transcript alone', async () => {
+  const { answer, handlers, said, wait } = await mountCall()
+  const lisbon = 'Lisbon is 14 degrees and clear.'
+
+  await answer('d1', 'weather in Lisbon', lisbon, 0)
+  act(() => handlers.onSpeechUnheard?.('d1', lisbon))
+  // The original reading starts after all: its audio plays, then ends.
+  act(() => handlers.onSpeakingChange?.(true))
+  await wait(1_000)
+  act(() => handlers.onSpeakingChange?.(false))
+  await wait(2_000)
+  expect(said('d1')).toEqual([['d1', lisbon]])
+
+  const rome = 'Rome is 20 degrees.'
+  await answer('d2', 'and Rome?', rome, 10)
+  act(() => handlers.onSpeechUnheard?.('d2', rome))
+  // Only its transcript shows it (the audio probe missed it).
+  act(() => handlers.onTranscript?.({ endMs: 21, speaker: 'assistant', startMs: 20, text: 'Rome is 20 degrees.' }))
+  await wait(2_000)
+  expect(said('d2')).toEqual([['d2', rome]])
+})
+
+it('a new request that reuses the delegation id gets its own retry', async () => {
+  const { answer, handlers, said, wait } = await mountCall()
+  const lisbon = 'Lisbon is 14 degrees and clear.'
+  const rome = 'Rome is 20 degrees.'
+
+  await answer('d1', 'weather in Lisbon', lisbon, 0)
+  act(() => handlers.onSpeechUnheard?.('d1', lisbon))
+  await wait(1_000)
+  // GPT-Live's aside fallback hands a new request over under the same id.
+  await answer('d1', 'and Rome?', rome, 10)
+  act(() => handlers.onSpeechUnheard?.('d1', rome))
+  await wait(1_000)
+
+  expect(said('d1')).toEqual([['d1', lisbon], ['d1', lisbon], ['d1', rome], ['d1', rome]])
+})
+
+it('a finished answer of several paragraphs ending without punctuation is handed over once, whole', async () => {
+  const { answer, said } = await mountCall()
+
+  await answer('d1', 'plan my day', 'First, the gym at seven.\n\nThen lunch with Sam\n\nFinally the dentist at four', 0)
+
+  expect(said('d1')).toEqual([['d1', 'First, the gym at seven. Then lunch with Sam Finally the dentist at four']])
+})

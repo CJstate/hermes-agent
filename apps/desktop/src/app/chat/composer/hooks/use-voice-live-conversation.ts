@@ -15,7 +15,7 @@ import {
 } from '@/lib/voice-live'
 import { LIVE_ENGINES } from '@/lib/voice-live-engines'
 import { ProgressCadence, VoiceFloor } from '@/lib/voice-live-floor'
-import { replySentences, SpokenLedger, unheardAnswerContext } from '@/lib/voice-live-reply'
+import { replyHandOff, replySentences, SpokenLedger, unheardAnswerContext } from '@/lib/voice-live-reply'
 import { voiceFinishedNote, voiceProgressNote, type VoiceTurnProgress } from '@/lib/voice-progress'
 import { capSpokenReply, cutReplyClosing } from '@/lib/voice-reply-length'
 import { isVoiceStatusQuestion, isVoiceStopCommand, withoutStatusQuestions } from '@/lib/voice-stop-word'
@@ -241,7 +241,11 @@ export function useVoiceLiveConversation({
   // after handing its answer over: a reading the voice never started is offered again, once.
   const handedRef = useRef<{ content: string; sentences: string[] }[]>([])
   const settledSpokenRef = useRef<null | string>(null)
-  const reofferedRef = useRef<null | string>(null)
+  // The request generation (`delegationGenRef`) already offered once more: GPT-Live's aside
+  // fallback reuses a delegation id for a new request, which gets its own retry.
+  const reofferedGenRef = useRef<null | number>(null)
+  // Un-marked for a retry and not handed over again yet: the original reading may still start.
+  const unmarkedRef = useRef<string[]>([])
   const reofferTimerRef = useRef<null | number>(null)
   // The card asked aloud and the user's spoken answer to it.
   const [askedCard] = useState(() => new LiveAskedCard(() => latest.current.voicePrompts))
@@ -357,6 +361,7 @@ export function useVoiceLiveConversation({
    *  said from here, including what the transport still holds for the voice to read. */
   const cancelReoffer = useCallback(() => {
     handedRef.current = []
+    unmarkedRef.current = []
     settledSpokenRef.current = null
 
     if (reofferTimerRef.current !== null) {
@@ -568,6 +573,18 @@ export function useVoiceLiveConversation({
         }
       }
 
+    /** The voice is producing output (audio or its transcript): what it was handed so far is being
+     *  heard, so nothing of it is offered again, and a retry still waiting is dropped. */
+    const voiceOutput = () => {
+      handedRef.current = []
+      ledger.mark(unmarkedRef.current)
+      unmarkedRef.current = []
+
+      if (reofferTimerRef.current !== null) {
+        cancelReoffer()
+      }
+    }
+
     const handlers: VoiceLiveHandlers = {
       onAuthFallback: whileCurrent(fallback => latest.current.onAuthFallback?.(fallback, modeRef.current)),
       // The voice model answers a bare "stop" itself (it just goes quiet) and
@@ -575,6 +592,7 @@ export function useVoiceLiveConversation({
       // transcript once the utterance settles.
       onTranscript: whileCurrent(fragment => {
         if (fragment.speaker !== 'user') {
+          voiceOutput()
           spokenLines.voiceSaid(fragment)
 
           return
@@ -805,9 +823,8 @@ export function useVoiceLiveConversation({
       onSpeakingChange: whileCurrent(speaking => {
         floor.mouthSpeakingChange(speaking, Date.now())
 
-        // The voice is reading: what it was handed so far is heard, never offered again.
         if (speaking) {
-          handedRef.current = []
+          voiceOutput()
         }
 
         speakingRef.current = speaking
@@ -820,7 +837,7 @@ export function useVoiceLiveConversation({
       // is free. Still driving: its sentences are un-marked, so the reply hands them over again in
       // order. Settled: it is said again as it was. A newer request (forgetUnsaid) drops it.
       onSpeechUnheard: whileCurrent((delegationId, content) => {
-        if (!delegationId || reofferedRef.current === delegationId) {
+        if (!delegationId || reofferedGenRef.current === delegationGenRef.current) {
           return
         }
 
@@ -828,8 +845,9 @@ export function useVoiceLiveConversation({
           const unheard = handedRef.current.filter(handed => content.includes(handed.content))
 
           if (unheard.length) {
-            reofferedRef.current = delegationId
-            ledger.unmark(unheard.flatMap(handed => handed.sentences))
+            reofferedGenRef.current = delegationGenRef.current
+            unmarkedRef.current = unheard.flatMap(handed => handed.sentences)
+            ledger.unmark(unmarkedRef.current)
             handedRef.current = handedRef.current.filter(handed => !unheard.includes(handed))
             resultFlowingRef.current = false
           }
@@ -841,7 +859,7 @@ export function useVoiceLiveConversation({
           return
         }
 
-        reofferedRef.current = delegationId
+        reofferedGenRef.current = delegationGenRef.current
 
         if (reofferTimerRef.current !== null) {
           window.clearInterval(reofferTimerRef.current)
@@ -994,7 +1012,7 @@ export function useVoiceLiveConversation({
       // A long answer: its start is spoken, the rest stays in the chat (closed by wrapUp below).
       const capped = capSpokenReply(response.text, { streaming: !final })
       const unsaid = ledger.unsaid(
-        replySentences(capped.text, { final: final || capped.cut, sealed: idleSettled || capped.cut })
+        replyHandOff(capped.text, { final: final || capped.cut, sealed: idleSettled || capped.cut }, final)
       )
       // Never over the user or the voice's own answer: unsaid sentences wait here for quiet, and a
       // newer delegation (submit clears the ledger and consumes this reply) drops them.
@@ -1004,6 +1022,7 @@ export function useVoiceLiveConversation({
         session.speak(delegationId, unsaid.join(' '))
         ledger.mark(unsaid)
         handedRef.current.push({ content: unsaid.join(' '), sentences: unsaid })
+        unmarkedRef.current = []
         resultFlowingRef.current = true
         corrections.resultHandedOff()
       }

@@ -31,7 +31,8 @@ export class LiveCommentaryQueue {
   constructor(
     private readonly send: (delegationId: null | string, content: string) => void,
     private readonly utterancePending: () => boolean,
-    private readonly onAbandoned?: (delegationId: null | string, content: string) => void
+    private readonly onAbandoned?: (delegationId: null | string, content: string) => void,
+    private readonly onStarted?: (delegationId: null | string, content: string) => void
   ) {}
 
   /** Hand `content` to the voice now, or once it has finished the reading it is voicing. */
@@ -56,8 +57,10 @@ export class LiveCommentaryQueue {
   voiceHeard(now = Date.now()): void {
     this.lastVoiceAt = now
 
-    if (this.reading) {
+    if (this.reading && !this.reading.heard) {
       this.reading.heard = true
+      // The voice started this reading: what it was handed is heard; what is queued is not yet.
+      this.onStarted?.(this.reading.delegationId, this.reading.content)
     }
   }
 

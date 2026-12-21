@@ -254,6 +254,8 @@ export interface VoiceLiveHandlers {
   onAuthFallback?: (fallback: LiveAuthFallback) => void
   /** A commentary reading timed out unheard after COMMENTARY_START_MS without producing audio or transcript. */
   onSpeechUnheard?: (delegationId: null | string, content: string) => void
+  /** The voice started reading a commentary reading: `content` is all it was handed for it. */
+  onSpeechHeard?: (delegationId: null | string, content: string) => void
 }
 
 const CLOSE_TIMEOUT_MS = 15_000
@@ -577,6 +579,9 @@ export class VoiceLiveSession implements VoiceLiveTransport {
     () => this.utterances.pending,
     (delegationId, content) => {
       this.handlers.onSpeechUnheard?.(delegationId, content)
+    },
+    (delegationId, content) => {
+      this.handlers.onSpeechHeard?.(delegationId, content)
     }
   )
   sessionId: null | string = null

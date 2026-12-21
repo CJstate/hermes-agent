@@ -122,6 +122,8 @@ it('a finished answer the voice never started reading is offered once more, and 
   await wait(3_000)
   reply = voiceReply(true, ['a2', 'Yes. It is'])
   await wait(400)
+  // The transport reports which reading the voice started (voice-live-commentary.ts).
+  act(() => handlers.onSpeechHeard?.('d2', 'Yes.'))
   act(() => handlers.onSpeakingChange?.(true))
   await wait(400)
   act(() => handlers.onSpeakingChange?.(false))
@@ -134,6 +136,29 @@ it('a finished answer the voice never started reading is offered once more, and 
     ['d2', 'Yes.'],
     ['d2', 'It is open. Yes. Doors at nine.'],
     ['d2', 'It is open. Yes. Doors at nine.']
+  ])
+
+  // A hand-off queued behind the reading being voiced: the voice's words for that reading do not
+  // count as hearing it, so when its own reading never starts it is still offered again.
+  act(() => {
+    void handlers.onDelegation('d3', [{ endMs: 5, speaker: 'user', startMs: 4, text: 'and the cafe?' }])
+  })
+  hook.rerender({ busy: true })
+  await wait(3_000)
+  reply = voiceReply(true, ['a3', 'First sentence. Second'])
+  await wait(400)
+  act(() => handlers.onSpeechHeard?.('d3', 'First sentence.'))
+  act(() => handlers.onTranscript?.({ endMs: 7, speaker: 'assistant', startMs: 6, text: 'First' }))
+  reply = voiceReply(true, ['a3', 'First sentence. Second sentence. Third'])
+  await wait(400)
+  act(() => handlers.onTranscript?.({ endMs: 8, speaker: 'assistant', startMs: 7, text: ' sentence.' }))
+  act(() => handlers.onSpeechUnheard?.('d3', 'Second sentence.'))
+  await wait(2_000)
+
+  expect(session.speak.mock.calls.filter(([id]) => id === 'd3')).toEqual([
+    ['d3', 'First sentence.'],
+    ['d3', 'Second sentence.'],
+    ['d3', 'Second sentence.']
   ])
 })
 

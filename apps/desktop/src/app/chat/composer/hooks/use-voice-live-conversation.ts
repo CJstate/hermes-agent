@@ -27,6 +27,7 @@ import type { VoiceSpokenLineSink } from '@/store/voice-spoken-lines'
 import { useComposerScope } from '../scope'
 
 import { createLiveMicFeed, type LiveMicFeed } from './live-mic-feed'
+import { admissionTurn, type LiveAdmission, type TurnStart, type TurnWindow } from './live-voice-admissions'
 import { LiveAskedCard } from './live-voice-asked-card'
 import { LiveVoiceCaptions } from './live-voice-captions'
 import { LiveVoiceCorrections, type PendingVoiceResponse } from './live-voice-corrections'
@@ -37,6 +38,8 @@ import type { ConversationStatus } from './use-voice-conversation'
 
 /** How long an accepted delegation may sit before the gateway shows the turn running. */
 const SUBMIT_SETTLE_GRACE_MS = 15_000
+// How often a waiting request's admission receipt may be read while nothing runs.
+const RECEIPT_CHECK_MS = 2_000
 const IDLE_SETTLE_MS = 1_500
 /** Idle hold after an accepted steer: the redirect seals the partial answer and restarts the turn. */
 const STEER_SETTLE_MS = 4_000
@@ -79,18 +82,20 @@ interface VoiceLiveConversationOptions {
   onStopWord?: () => void
   /** Submit a Hermes turn: `text` is the user's last words (the bubble and the
    *  persisted row), `voiceContext` the recent spoken exchange for the model. */
-  onSubmit: (text: string, voiceContext: string) => Promise<void> | void
+  onSubmit: (text: string, voiceContext: string) => LiveAdmission | Promise<LiveAdmission | void> | void
   /** The voice starts a line in its own words: where to show it once it is over (bound now, to
    *  the chat on screen), or null. Shown in the chat only (store/voice-spoken-lines.ts), never
    *  submitted or given to any model. */
   beginSpokenLine?: () => null | VoiceSpokenLineSink
-  /** The unspoken reply; `turn` (1-based, `turnCount`'s numbering): only that turn's. */
-  pendingResponse: (turn?: number) => PendingVoiceResponse | null
-  consumePendingResponse: (turn?: number) => void
-  /** How many turns the chat has started (user rows, a joining aside or steer not counted). A
-   *  request queued behind a running turn has its own turn, so the running one's reply stays its
-   *  own. Absent: a queued request takes over the running turn's delegation at once. */
-  turnCount?: () => number
+  /** The unspoken reply; `turn`: only that admission's turn. */
+  pendingResponse: (turn?: TurnWindow) => PendingVoiceResponse | null
+  consumePendingResponse: (turn?: TurnWindow) => void
+  /** The session's turn starts since the call began, by owner admission (live-voice-admissions.ts).
+   *  With it a request made while a turn runs (busy_input_mode steer/queue) waits for its own
+   *  admission to start, and each delegation's reply is its own turn. Absent: it takes over at once. */
+  turnStarts?: () => readonly TurnStart[]
+  /** The owner's receipt status of an admission (`prompt.receipt`): a queued one that ended unstarted. */
+  admissionStatus?: (admissionId: string) => Promise<null | string>
   /** Text turns to seed the live model with when the session opens. */
   seedHistory: () => LiveHistoryMessage[]
   /** How far the running turn has got (quiet progress for the voice). */
@@ -159,7 +164,8 @@ export function useVoiceLiveConversation({
   pendingResponse,
   consumePendingResponse,
   seedHistory,
-  turnCount,
+  turnStarts,
+  admissionStatus,
   turnProgress,
   voicePrompts,
   beforeMicOpen
@@ -214,11 +220,13 @@ export function useVoiceLiveConversation({
   const delegationRef = useRef<null | string>(null)
   // The engine's request the running delegation was submitted for (`requestKey`).
   const runningRequestRef = useRef<null | string>(null)
-  // Requests queued behind the running delegation's turn (busy_input_mode steer/queue), oldest
-  // first: each takes the call over once the turn before it is over (`turn`: its own).
-  const queuedRef = useRef<{ id: string; request: null | string; turn: number }[]>([])
-  // The turn the running delegation took over from the queue (0: its row was sent with it).
-  const activeTurnRef = useRef(0)
+  // Requests made while a turn ran (busy_input_mode steer/queue), oldest first, each bound to the
+  // owner admission its submit got (undefined until the ack): it takes the call over once that
+  // admission's turn starts, and leaves when it was refused or ended unstarted.
+  const queuedRef = useRef<{ admission?: string; id: string; request: null | string }[]>([])
+  // The running delegation's admission (undefined: not acked yet; null: untracked).
+  const activeAdmissionRef = useRef<null | string | undefined>(null)
+  const receiptCheckedAtRef = useRef(0)
   // The sentences of this delegation's reply already handed to the voice (lib/voice-live-reply.ts).
   const ledgerRef = useRef<null | SpokenLedger>(null)
   ledgerRef.current ??= new SpokenLedger()
@@ -308,7 +316,8 @@ export function useVoiceLiveConversation({
     pendingResponse,
     consumePendingResponse,
     seedHistory,
-    turnCount
+    turnStarts,
+    admissionStatus
   })
 
   latest.current = {
@@ -329,7 +338,8 @@ export function useVoiceLiveConversation({
     pendingResponse,
     consumePendingResponse,
     seedHistory,
-    turnCount
+    turnStarts,
+    admissionStatus
   }
 
   // eslint-disable-next-line hermes-desktop/no-atom-mirrored-ref -- legitimate non-atom ref write (see eslint rule comment)
@@ -344,10 +354,6 @@ export function useVoiceLiveConversation({
 
   const setDelegation = useCallback(
     (id: null | string) => {
-      if (id === null) {
-        queuedRef.current = []
-      }
-
       delegationRef.current = id
       corrections.requestChanged()
       setActiveDelegation(id)
@@ -383,12 +389,65 @@ export function useVoiceLiveConversation({
 
     if (speakingRef.current) {
       setStatus('speaking')
-    } else if (delegationRef.current) {
+    } else if (delegationRef.current || queuedRef.current.length > 0) {
       setStatus('thinking')
     } else {
       setStatus('listening')
     }
   }, [])
+
+  /** A waiting request whose admission's turn has started takes the call over once no delegation
+   *  holds it. The answer before it may still be playing: only the sentence ledger starts over. */
+  const promoteStarted = useCallback(() => {
+    const starts = latest.current.turnStarts?.() ?? []
+    const index = queuedRef.current.findIndex(entry => admissionTurn(starts, entry.admission).started)
+
+    if (delegationRef.current !== null || index < 0) {
+      return
+    }
+
+    const [next] = queuedRef.current.splice(index, 1)
+    setDelegation(next.id)
+    activeAdmissionRef.current = next.admission
+    runningRequestRef.current = next.request
+    ledger.clear()
+    progressNoteRef.current = null
+    sentNoteRef.current = null
+    turnObservedRef.current = false
+    awaitingFreshTurnRef.current = false
+    idleHoldMsRef.current = IDLE_SETTLE_MS
+    idleSinceRef.current = null
+    submittedAtRef.current = Date.now()
+    progressCadenceRef.current.reset()
+    resultFlowingRef.current = false
+  }, [ledger, setDelegation])
+
+  /** A waiting admission the owner ended without starting it (cancelled, failed) leaves: read from its
+   *  receipt while nothing runs, the moment its turn would otherwise have begun. */
+  const dropUnstarted = useCallback(() => {
+    const status = latest.current.admissionStatus
+    const now = Date.now()
+
+    if (!status || busyRef.current || now - receiptCheckedAtRef.current < RECEIPT_CHECK_MS) {
+      return
+    }
+
+    const unstarted = (entry: { admission?: string }) =>
+      Boolean(entry.admission) && !admissionTurn(latest.current.turnStarts?.() ?? [], entry.admission).started
+
+    receiptCheckedAtRef.current = now
+
+    for (const entry of queuedRef.current.filter(unstarted)) {
+      void status(entry.admission!)
+        .catch(() => null)
+        .then(state => {
+          if ((state === 'terminal' || state === 'unknown') && unstarted(entry)) {
+            queuedRef.current = queuedRef.current.filter(queued => queued !== entry)
+            refreshStatus()
+          }
+        })
+    }
+  }, [refreshStatus])
 
   const end = useCallback(async () => {
     startEpochRef.current += 1
@@ -404,6 +463,7 @@ export function useVoiceLiveConversation({
     finishedNote.cancel()
     const session = sessionRef.current
     sessionRef.current = null
+    queuedRef.current = []
     setDelegation(null)
     ledger.clear()
     speakingRef.current = false
@@ -670,6 +730,7 @@ export function useVoiceLiveConversation({
         sessionRef.current = null
         spokenLines.flush()
         micFeed.reset()
+        queuedRef.current = []
         setDelegation(null)
         setStatus('idle')
 
@@ -726,6 +787,7 @@ export function useVoiceLiveConversation({
           // "Cancel that" is taken: it never opens the next request.
           delegatedThroughRef.current = delegationPrompt(context, delegatedThroughRef.current).through
           void latest.current.onInterrupt?.()
+          queuedRef.current = []
           setDelegation(null)
           forgetUnsaid()
           progressNoteRef.current = null
@@ -793,30 +855,41 @@ export function useVoiceLiveConversation({
 
           const unheard = unheardFinishedAnswer()
           const turnContext = unheard.length ? `${voiceContext}\n${unheardAnswerContext(unheard)}` : voiceContext
-          const turns = latest.current.turnCount?.()
 
-          // Queued behind the voice's running turn: that turn keeps the call (its answer is said under
-          // its own delegation) and this request takes over once its own turn begins.
-          if (busyRef.current && keepsTurn && delegationRef.current && turns !== undefined) {
-            // After every turn already started or assigned (a queued row may show before its request
-            // takes the call over).
-            const turn = Math.max(turns, activeTurnRef.current, queuedRef.current.at(-1)?.turn ?? 0) + 1
-            queuedRef.current.push({ id: delegationId, request, turn })
+          // While a turn runs, a delegation still holds the call or requests wait, this request waits
+          // for its own admission's turn: nothing running, waiting or still to be said is replaced.
+          const waits = busyRef.current || delegationRef.current !== null || queuedRef.current.length > 0
+
+          if (keepsTurn && waits && latest.current.turnStarts) {
+            const entry: { admission?: string; id: string; request: null | string } = { id: delegationId, request }
+            const leave = () => (queuedRef.current = queuedRef.current.filter(queued => queued !== entry))
+            queuedRef.current.push(entry)
             taskInCallRef.current = true
             floor.touch(Date.now())
-            void Promise.resolve(latest.current.onSubmit(prompt, turnContext)).catch(error => {
-              notifyError(error, voiceCopy.liveDelegationFailed)
-              queuedRef.current = queuedRef.current.filter(entry => entry.id !== delegationId)
-              session.speak(delegationId, 'Sorry, I could not reach Hermes for that request.')
-            })
+            refreshStatus()
+            void Promise.resolve(latest.current.onSubmit(prompt, turnContext)).then(
+              admitted => {
+                // Refused, or accepted with no admission to follow: no turn of its own to wait for.
+                if (admitted && admitted.admissionId) {
+                  entry.admission = admitted.admissionId
+                } else {
+                  leave()
+                }
+              },
+              error => {
+                leave()
+                notifyError(error, voiceCopy.liveDelegationFailed)
+                session.speak(delegationId, 'Sorry, I could not reach Hermes for that request.')
+              }
+            )
 
             return
           }
+
           const superseded = latest.current.pendingResponse()
 
           setDelegation(delegationId)
-          queuedRef.current = []
-          activeTurnRef.current = 0
+          activeAdmissionRef.current = undefined
           corrections.requestSuperseded(superseded)
           runningRequestRef.current = request
           taskInCallRef.current = true
@@ -833,7 +906,11 @@ export function useVoiceLiveConversation({
           resultFlowingRef.current = false
           latest.current.consumePendingResponse()
           refreshStatus()
-          void Promise.resolve(latest.current.onSubmit(prompt, turnContext)).catch(error => {
+          void Promise.resolve(latest.current.onSubmit(prompt, turnContext)).then(admitted => {
+            if (delegationRef.current === delegationId) {
+              activeAdmissionRef.current = admitted ? admitted.admissionId : null
+            }
+          }, error => {
             notifyError(error, voiceCopy.liveDelegationFailed)
             session.speak(delegationId, 'Sorry, I could not reach Hermes for that request.')
             setDelegation(null)
@@ -930,8 +1007,22 @@ export function useVoiceLiveConversation({
     const session = sessionRef.current
     const delegationId = delegationRef.current
 
-    if (!session || !delegationId) {
+    if (!session) {
       return undefined
+    }
+
+    if (!delegationId) {
+      // No delegation holds the call: waiting requests take it over as their own turns start.
+      const waiting = () => {
+        if (sessionRef.current === session && !delegationRef.current && queuedRef.current.length > 0) {
+          dropUnstarted()
+          promoteStarted()
+        }
+      }
+
+      const timer = window.setInterval(waiting, 200)
+
+      return () => window.clearInterval(timer)
     }
 
     const trackBusy = () => {
@@ -988,13 +1079,13 @@ export function useVoiceLiveConversation({
       response: PendingVoiceResponse,
       now: number,
       idleSettled: boolean,
-      overtaken: boolean,
-      turn: number | undefined
+      over: boolean,
+      turn: TurnWindow | undefined
     ): boolean => {
       turnObservedRef.current = true
 
-      // A turn the next queued request's row follows is over, though busy now reads that request.
-      const final = !response.pending && (overtaken || !busyRef.current)
+      // A turn another admission's turn followed is over, though busy now reads that one.
+      const final = !response.pending && (over || !busyRef.current)
 
       // The voice may be asked how it is going before it says the answer: from now on it is done.
       if (final && doneNotedRef.current !== delegationId) {
@@ -1036,32 +1127,11 @@ export function useVoiceLiveConversation({
       return true
     }
 
-    /** This turn is over: the oldest queued request takes the call over (its turn may not have
-     *  begun yet: it settles only once seen running, or after the submit grace). */
+    /** This turn is over: a waiting request whose admission's turn has started takes the call over;
+     *  the others keep waiting (the next start promotes them: `promoteStarted`). */
     const handOver = () => {
-      const next = queuedRef.current.shift()
-
-      if (!next) {
-        setDelegation(null)
-
-        return
-      }
-
-      setDelegation(next.id)
-      activeTurnRef.current = next.turn
-      runningRequestRef.current = next.request
-      // The finished answer may still be playing or waiting in the transport: only the hook's own
-      // sentence tracking starts over.
-      ledger.clear()
-      progressNoteRef.current = null
-      sentNoteRef.current = null
-      turnObservedRef.current = false
-      awaitingFreshTurnRef.current = false
-      idleHoldMsRef.current = IDLE_SETTLE_MS
-      idleSinceRef.current = null
-      submittedAtRef.current = Date.now()
-      progressCadenceRef.current.reset()
-      resultFlowingRef.current = false
+      setDelegation(null)
+      promoteStarted()
     }
 
     const tick = () => {
@@ -1072,16 +1142,13 @@ export function useVoiceLiveConversation({
       trackBusy()
 
       const now = Date.now()
-      // A request queued behind this turn bounds its reply, and its row starting means this turn is over.
-      const nextTurn = queuedRef.current[0]?.turn
-      const turn = nextTurn === undefined ? undefined : nextTurn - 1
-      const overtaken = nextTurn !== undefined && (latest.current.turnCount?.() ?? 0) >= nextTurn
+      // This delegation's own turn: its reply window, and over once any later admission's turn began.
+      const { over, window: turn } = admissionTurn(latest.current.turnStarts?.() ?? [], activeAdmissionRef.current)
 
       // Idle must hold for a moment before the turn counts as over: the first submit in a new chat
       // re-homes the draft onto its real session, and a steer seals the partial answer and restarts
       // the turn, and busy reads false for a beat in both while Hermes is still working.
-      const idleSettled =
-        overtaken || (idleSinceRef.current !== null && now - idleSinceRef.current >= idleHoldMsRef.current)
+      const idleSettled = over || (idleSinceRef.current !== null && now - idleSinceRef.current >= idleHoldMsRef.current)
 
       const response = corrections.speakable(latest.current.pendingResponse(turn), {
         settled: idleSettled,
@@ -1096,7 +1163,7 @@ export function useVoiceLiveConversation({
       speakWhileWaiting(now, Boolean(response))
 
       if (response) {
-        if (driveReply(response, now, idleSettled, overtaken, turn)) {
+        if (driveReply(response, now, idleSettled, over, turn)) {
           handOver()
           finishedNote.schedule(session, delegationId, response.text)
           refreshStatus()
@@ -1109,13 +1176,15 @@ export function useVoiceLiveConversation({
       // reading "idle and no reply" as a finished turn.
       if (idleSettled && (turnObservedRef.current || now - submittedAtRef.current > SUBMIT_SETTLE_GRACE_MS)) {
         // Turn settled without a speakable reply (tool-only, error, interrupted).
+        const saidNothing = ledger.empty
+
         if (turn !== undefined) {
           latest.current.consumePendingResponse(turn)
         }
 
         handOver()
 
-        if (ledger.empty) {
+        if (saidNothing) {
           finishedNote.schedule(session, delegationId, null)
         }
 
@@ -1132,8 +1201,10 @@ export function useVoiceLiveConversation({
     askedCard,
     busy,
     corrections,
+    dropUnstarted,
     finishedNote,
     ledger,
+    promoteStarted,
     refreshStatus,
     setDelegation,
     status

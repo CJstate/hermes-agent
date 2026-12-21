@@ -5,12 +5,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { type ChatMessage, collectUnspokenTurnSpeech } from '@/lib/chat-messages'
 import type { VoiceLiveHandlers } from '@/lib/voice-live'
 
-import { throughTurn, userTurnCount } from './live-voice-turns'
+import { inTurnWindow, type LiveAdmission, type TurnStart } from './live-voice-admissions'
 import { useVoiceLiveConversation } from './use-voice-live-conversation'
 
 // #142410: under display.busy_input_mode steer/queue a newer spoken request never kills the
-// running turn (and its tool call): steer joins it, queue waits behind it. Gemini Live is the
-// transport (its hand-offs carry the explicit request).
+// running turn (and its tool call): steer joins it, queue waits behind it for its own owner
+// admission (live-voice-admissions.ts). Gemini Live is the transport (its hand-offs carry the
+// explicit request).
 
 const transport = vi.hoisted(() => ({
   dropped: 0,
@@ -53,7 +54,8 @@ describe('Live voice: busy_input_mode keeps a running turn for a newer request',
     busyInputMode: 'queue' | 'steer',
     steerResult: (() => Promise<boolean>) | boolean | Promise<boolean>
   ) {
-    const onSubmit = vi.fn()
+    let admitted = 0
+    const onSubmit = vi.fn((): LiveAdmission => ({ admissionId: `adm-${++admitted}` }))
     const onInterrupt = vi.fn()
     const onSteer = vi.fn(() => (typeof steerResult === 'function' ? steerResult() : steerResult))
 
@@ -69,7 +71,8 @@ describe('Live voice: busy_input_mode keeps a running turn for a newer request',
           onSteer,
           onSubmit,
           pendingResponse: () => null,
-          seedHistory: () => []
+          seedHistory: () => [],
+          turnStarts: () => []
         }),
       { initialProps: { busy: false } }
     )
@@ -134,126 +137,6 @@ describe('Live voice: busy_input_mode keeps a running turn for a newer request',
     expect(onInterrupt).not.toHaveBeenCalled()
   })
 
-  /** A call in a fake chat (real turn bounds and reply collection) whose voice handed off A, running. */
-  async function queuedChat() {
-    const continuesTurn = (message: ChatMessage) => message.voiceAside === true
-    const chat = { messages: [] as ChatMessage[], spoken: null as null | string }
-    const slice = (turn?: number) => (turn === undefined ? chat.messages : throughTurn(chat.messages, turn, continuesTurn))
-    const onSubmit = vi.fn()
-    const onInterrupt = vi.fn()
-
-    const hook = renderHook(
-      ({ busy }: { busy: boolean }) =>
-        useVoiceLiveConversation({
-          busy,
-          busyInputMode: 'queue',
-          consumePendingResponse: turn => {
-            chat.spoken = slice(turn).findLast(message => message.role === 'assistant')?.id ?? chat.spoken
-          },
-          enabled: true,
-          mode: 'gemini-live',
-          onInterrupt,
-          onSubmit,
-          pendingResponse: turn => collectUnspokenTurnSpeech(slice(turn), chat.spoken, continuesTurn),
-          seedHistory: () => [],
-          turnCount: () => userTurnCount(chat.messages, continuesTurn)
-        }),
-      { initialProps: { busy: false } }
-    )
-
-    await act(async () => {
-      await hook.result.current.start()
-    })
-    const handlers = transport.handlers[0]
-    const heard = [{ endMs: 1_000, speaker: 'user' as const, startMs: 0, text: 'Run the slow build' }]
-    const push = (id: string, role: 'assistant' | 'user', text: string) =>
-      chat.messages.push({ id, parts: [{ text, type: 'text' }], role } as ChatMessage)
-    const wait = (ms: number) => act(() => void vi.advanceTimersByTime(ms))
-    const handOff = (id: string, request: string) =>
-      act(async () => {
-        void handlers.onDelegation(id, heard, { action: 'ask', request })
-        await Promise.resolve()
-      })
-    const said = (id: string) => transport.speak.filter(([to]) => to === id).map(([, text]) => text).join(' ')
-
-    await handOff('del-1', 'Run the slow build')
-    push('u-a', 'user', 'Run the slow build')
-    hook.rerender({ busy: true })
-    await wait(500)
-
-    return { handOff, handlers, hook, onInterrupt, onSubmit, push, said, wait }
-  }
-
-  // A queued request never takes the running turn's answer, nor settles before its own turn runs:
-  // A answers after B queued (then a quiet gap, or B's turn at once), then B answers.
-  it.each(['a quiet gap', 'no gap'])('each queued turn is spoken under its own delegation (%s)', async gap => {
-    vi.useFakeTimers()
-
-    try {
-      const { handOff, hook, onInterrupt, onSubmit, push, said, wait } = await queuedChat()
-      await handOff('del-2', 'And also run the linter')
-      await wait(500)
-
-      push('a-1', 'assistant', 'The build passed.')
-      transport.dropped = 0
-
-      if (gap === 'a quiet gap') {
-        hook.rerender({ busy: false })
-        await wait(3_000)
-      }
-
-      // B's queued turn runs: its row, then its answer.
-      push('u-b', 'user', 'And also run the linter')
-      hook.rerender({ busy: true })
-      await wait(3_000)
-      push('b-1', 'assistant', 'The linter is clean.')
-      hook.rerender({ busy: false })
-      await wait(5_000)
-
-      expect(onInterrupt).not.toHaveBeenCalled()
-      expect(onSubmit).toHaveBeenCalledTimes(2)
-      expect(said('del-1')).toContain('The build passed.')
-      expect(said('del-1')).not.toContain('linter')
-      expect(said('del-2')).toContain('The linter is clean.')
-      expect(said('del-2')).not.toContain('build passed')
-      // The finished answer handed to the transport is never dropped when the next turn takes over.
-      expect(transport.dropped).toBe(0)
-    } finally {
-      vi.useRealTimers()
-    }
-  })
-
-  // C queued after B's row showed, while A still holds the call (its answer waits for quiet): C's
-  // turn is the one after B's, so B's answer window never takes C's answer.
-  it('a request queued after a queued row showed gets the next turn', async () => {
-    vi.useFakeTimers()
-
-    try {
-      const { handOff, handlers, hook, push, said, wait } = await queuedChat()
-      await handOff('del-2', 'And also run the linter')
-      push('a-1', 'assistant', 'The build passed.')
-      act(() => handlers.onSpeakingChange?.(true))
-      push('u-b', 'user', 'And also run the linter')
-      await wait(500)
-      await handOff('del-3', 'Then deploy it')
-      act(() => handlers.onSpeakingChange?.(false))
-      await wait(3_000)
-
-      push('b-1', 'assistant', 'The linter is clean.')
-      push('u-c', 'user', 'Then deploy it')
-      await wait(3_000)
-      push('c-1', 'assistant', 'Deployed.')
-      hook.rerender({ busy: false })
-      await wait(5_000)
-
-      expect(said('del-1')).toContain('The build passed.')
-      expect(said('del-2')).toContain('The linter is clean.')
-      expect(said('del-2')).not.toContain('Deployed')
-      expect(said('del-3')).toContain('Deployed.')
-    } finally {
-      vi.useRealTimers()
-    }
-  })
 
   // An ambiguous steer failure (a timeout: it may have landed) is never sent again as a request.
   it('a steer that fails ambiguously is not resent', async () => {
@@ -267,5 +150,236 @@ describe('Live voice: busy_input_mode keeps a running turn for a newer request',
     expect(onSteer).toHaveBeenCalledTimes(1)
     expect(onSubmit).toHaveBeenCalledTimes(1)
     expect(onInterrupt).not.toHaveBeenCalled()
+  })
+})
+
+describe('Live voice: each queued request is its own owner admission', () => {
+  beforeEach(() => {
+    transport.handlers.length = 0
+    transport.speak.length = 0
+  })
+  afterEach(cleanup)
+
+  /** A call in a fake chat: the owner's turn starts by admission (what `turnAdmissionId` and
+   *  `turnAnchorId` record live), real reply windows and collection. */
+  async function admissionChat({ refuse = [] as string[] } = {}) {
+    const continuesTurn = (message: ChatMessage) => message.voiceAside === true
+    const chat = { messages: [] as ChatMessage[], spoken: null as null | string, starts: [] as TurnStart[] }
+    const onInterrupt = vi.fn()
+
+    // Each spoken request is admitted as `adm-<request's first word>`, or refused.
+    const onSubmit = vi.fn((text: string): LiveAdmission => {
+      const name = text.split(' ')[0].toLowerCase()
+
+      return refuse.includes(name) ? false : { admissionId: `adm-${name}` }
+    })
+
+    const hook = renderHook(
+      ({ busy }: { busy: boolean }) =>
+        useVoiceLiveConversation({
+          busy,
+          busyInputMode: 'queue',
+          consumePendingResponse: turn => {
+            chat.spoken = inTurnWindow(chat.messages, turn).findLast(message => message.role === 'assistant')?.id ?? chat.spoken
+          },
+          enabled: true,
+          mode: 'gemini-live',
+          onInterrupt,
+          onSubmit,
+          pendingResponse: turn => collectUnspokenTurnSpeech(inTurnWindow(chat.messages, turn), chat.spoken, continuesTurn),
+          seedHistory: () => [],
+          turnStarts: () => chat.starts
+        }),
+      { initialProps: { busy: false } }
+    )
+
+    await act(async () => {
+      await hook.result.current.start()
+    })
+    const handlers = transport.handlers[0]
+    const heard = [{ endMs: 1_000, speaker: 'user' as const, startMs: 0, text: 'Run the slow build' }]
+    const push = (id: string, role: 'assistant' | 'user', text: string) =>
+      chat.messages.push({ id, parts: [{ text, type: 'text' }], role } as ChatMessage)
+    const wait = (ms: number) => act(() => void vi.advanceTimersByTime(ms))
+
+    const say = (id: string, request: string) =>
+      act(async () => {
+        void handlers.onDelegation(id, heard, { action: 'ask', request })
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+
+    /** The owner starts `admission`'s turn: its prompt row, then the stamped start. */
+    const start = (admission: string, row: string, text: string) => {
+      push(row, 'user', text)
+      chat.starts.push({ admissionId: admission, anchorId: row })
+      hook.rerender({ busy: true })
+    }
+
+    const idle = () => hook.rerender({ busy: false })
+    const said = (id: string) => transport.speak.filter(([to]) => to === id).map(([, text]) => text).join(' ')
+    const speaking = (on: boolean) => act(() => handlers.onSpeakingChange?.(on))
+
+    return { idle, onInterrupt, onSubmit, push, said, say, speaking, start, wait }
+  }
+
+  /** Voice A (`Run the slow build`) handed off and running. */
+  async function runningA(options?: { refuse?: string[] }) {
+    const chat = await admissionChat(options)
+    await chat.say('del-1', 'Run the slow build')
+    chat.start('adm-run', 'u-a', 'Run the slow build')
+    await chat.wait(500)
+
+    return chat
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers()
+    transport.dropped = 0
+  })
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  // A answers after B queued (then a quiet gap, or B's turn at once), then B answers: each is said
+  // under its own delegation, and A's speech is never dropped when B takes over.
+  it.each(['a quiet gap', 'no gap'])('each queued turn is spoken under its own delegation (%s)', async gap => {
+    const { idle, onInterrupt, onSubmit, push, said, say, start, wait } = await runningA()
+    await say('del-2', 'And also run the linter')
+    await wait(500)
+    push('a-1', 'assistant', 'The build passed.')
+    transport.dropped = 0
+
+    if (gap === 'a quiet gap') {
+      idle()
+      await wait(3_000)
+    }
+
+    start('adm-and', 'u-b', 'And also run the linter')
+    await wait(3_000)
+    push('b-1', 'assistant', 'The linter is clean.')
+    idle()
+    await wait(5_000)
+
+    expect(onInterrupt).not.toHaveBeenCalled()
+    expect(onSubmit).toHaveBeenCalledTimes(2)
+    expect(said('del-1')).toContain('The build passed.')
+    expect(said('del-1')).not.toContain('linter')
+    expect(said('del-2')).toContain('The linter is clean.')
+    expect(said('del-2')).not.toContain('build passed')
+    expect(transport.dropped).toBe(0)
+  })
+
+  // C queued after B's row showed, while A still holds the call (its answer waits for quiet).
+  it('a request queued after a queued turn began is its own turn', async () => {
+    const { idle, push, said, say, speaking, start, wait } = await runningA()
+    await say('del-2', 'And also run the linter')
+    push('a-1', 'assistant', 'The build passed.')
+    speaking(true)
+    start('adm-and', 'u-b', 'And also run the linter')
+    await wait(500)
+    await say('del-3', 'Then deploy it')
+    speaking(false)
+    await wait(3_000)
+    push('b-1', 'assistant', 'The linter is clean.')
+    start('adm-then', 'u-c', 'Then deploy it')
+    await wait(3_000)
+    push('c-1', 'assistant', 'Deployed.')
+    idle()
+    await wait(5_000)
+
+    expect(said('del-1')).toContain('The build passed.')
+    expect(said('del-2')).toContain('The linter is clean.')
+    expect(said('del-2')).not.toContain('Deployed')
+    expect(said('del-3')).toContain('Deployed.')
+  })
+
+  // A typed turn is another admission: B spoken while it runs waits for its own, and the typed
+  // answer is never said under B.
+  it('a request spoken during a typed turn waits for its own turn', async () => {
+    const { idle, onInterrupt, push, said, say, start, wait } = await admissionChat()
+    start('adm-typed', 'u-t', 'Summarise the log')
+    await wait(500)
+    await say('del-2', 'And also run the linter')
+    push('t-1', 'assistant', 'The typed answer.')
+    idle()
+    await wait(3_000)
+    start('adm-and', 'u-b', 'And also run the linter')
+    await wait(1_000)
+    push('b-1', 'assistant', 'The linter is clean.')
+    idle()
+    await wait(5_000)
+
+    expect(onInterrupt).not.toHaveBeenCalled()
+    expect(said('del-2')).toContain('The linter is clean.')
+    expect(said('del-2')).not.toContain('typed answer')
+  })
+
+  // A typed request queued between voice A and B is its own admission: its answer is neither A's
+  // nor B's, and B still gets its own turn.
+  it('a typed turn between two voice turns belongs to neither', async () => {
+    const { idle, push, said, say, start, wait } = await runningA()
+    await say('del-2', 'And also run the linter')
+    push('a-1', 'assistant', 'The build passed.')
+    start('adm-typed', 'u-t', 'Summarise the log')
+    await wait(3_000)
+    push('t-1', 'assistant', 'The typed answer.')
+    start('adm-and', 'u-b', 'And also run the linter')
+    await wait(1_000)
+    push('b-1', 'assistant', 'The linter is clean.')
+    idle()
+    await wait(5_000)
+
+    expect(said('del-1')).toContain('The build passed.')
+    expect(said('del-1')).not.toContain('typed answer')
+    expect(said('del-2')).toContain('The linter is clean.')
+    expect(said('del-2')).not.toContain('typed answer')
+  })
+
+  // A queued request the owner refused holds no slot: the next one is answered under its own id.
+  it('a refused queued request leaves its slot', async () => {
+    const { idle, push, said, say, start, wait } = await runningA({ refuse: ['and'] })
+    await say('del-2', 'And also run the linter')
+    await say('del-3', 'Then deploy it')
+    push('a-1', 'assistant', 'The build passed.')
+    start('adm-then', 'u-c', 'Then deploy it')
+    await wait(3_000)
+    push('c-1', 'assistant', 'Deployed.')
+    idle()
+    await wait(5_000)
+
+    expect(said('del-1')).toContain('The build passed.')
+    expect(said('del-2')).toBe('')
+    expect(said('del-3')).toContain('Deployed.')
+  })
+
+  // C spoken in the idle gap after A finished (its answer not yet said) with B waiting: nothing is
+  // replaced. A's answer is still said, B and C each get their own turn.
+  it('a request spoken in the idle gap keeps every waiting turn and unsaid answer', async () => {
+    const { idle, onSubmit, push, said, say, speaking, start, wait } = await runningA()
+    await say('del-2', 'And also run the linter')
+    speaking(true)
+    push('a-1', 'assistant', 'The build passed.')
+    idle()
+    await wait(2_000)
+    transport.dropped = 0
+    await say('del-3', 'Then deploy it')
+    speaking(false)
+    await wait(3_000)
+    start('adm-and', 'u-b', 'And also run the linter')
+    await wait(1_000)
+    push('b-1', 'assistant', 'The linter is clean.')
+    start('adm-then', 'u-c', 'Then deploy it')
+    await wait(3_000)
+    push('c-1', 'assistant', 'Deployed.')
+    idle()
+    await wait(5_000)
+
+    expect(onSubmit).toHaveBeenCalledTimes(3)
+    expect(transport.dropped).toBe(0)
+    expect(said('del-1')).toContain('The build passed.')
+    expect(said('del-2')).toContain('The linter is clean.')
+    expect(said('del-2')).not.toContain('Deployed')
+    expect(said('del-3')).toContain('Deployed.')
   })
 })

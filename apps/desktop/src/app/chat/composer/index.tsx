@@ -1432,6 +1432,7 @@ export function ChatBar({
   } = useComposerVoice({
     busy,
     busyInputMode,
+    requestGateway: requestBusyConfig,
     clearDraft,
     disabled: composerControlsDisabled,
     focusInput,

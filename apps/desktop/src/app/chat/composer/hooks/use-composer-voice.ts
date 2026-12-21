@@ -1,8 +1,11 @@
+import { randomUuid } from '@hermes/shared'
 import { useStore } from '@nanostores/react'
 import { computed } from 'nanostores'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 
+import { observeCanonicalAdmissions } from '@/api/canonical-protocol'
 import { useSessionView } from '@/app/chat/session-view'
+import type { GatewayRequester } from '@/app/contrib/types'
 import { useI18n } from '@/i18n'
 import { type ChatMessage, chatMessageText, collectUnspokenTurnSpeech, lastTextPartText } from '@/lib/chat-messages'
 import { triggerHaptic } from '@/lib/haptics'
@@ -56,7 +59,7 @@ import { onComposerDictationRequest, onComposerVoiceToggleRequest } from '../foc
 import { useComposerScope, useComposerSurfaceId } from '../scope'
 import type { ChatBarProps } from '../types'
 
-import { throughTurn, userTurnCount } from './live-voice-turns'
+import { inTurnWindow, type LiveAdmission, type TurnStart, type TurnWindow, watchTurnStarts } from './live-voice-admissions'
 import { useAutoSpeakReplies } from './use-auto-speak-replies'
 import { useVoiceConversation } from './use-voice-conversation'
 import { useVoiceLiveConversation } from './use-voice-live-conversation'
@@ -66,6 +69,8 @@ import { useVoiceSpokenLineBinding } from './use-voice-spoken-line-binding'
 
 interface UseComposerVoiceArgs {
   busy: boolean
+  /** Gateway reads for this chat (a queued live request's `prompt.receipt`). */
+  requestGateway?: GatewayRequester
   /** The chat's `display.busy_input_mode` (null until loaded). */
   busyInputMode?: BusyInputMode | null
   clearDraft: () => void
@@ -105,6 +110,7 @@ interface UseComposerVoiceArgs {
 // health: allow FUNC_LINES -- #170929: voice ownership is part of this lifecycle; splitting the existing wake/TTS/session-switch wiring is separate work
 export function useComposerVoice({
   busy,
+  requestGateway,
   busyInputMode = null,
   clearDraft,
   disabled,
@@ -257,19 +263,19 @@ export function useComposerVoice({
   // A voice aside or steer row joins the running turn; any other user row starts a turn.
   const continuesTurn = (message: ChatMessage) => message.voiceAside === true
 
-  /** `turn`: only that turn's reply (a live request queued behind it has its own turn). */
-  const pendingTurnResponse = (turn?: number) => {
+  /** `turn`: only that admission's turn (a live request queued behind it has its own). */
+  const pendingTurnResponse = (turn?: TurnWindow) => {
     const all = $messages.get()
-    const messages = turn === undefined ? all : throughTurn(all, turn, continuesTurn)
+    const messages = inTurnWindow(all, turn)
 
     return collectUnspokenTurnSpeech(messages, resolveSpokenReply(sessionId, all)?.id ?? null, continuesTurn, {
       turnRunning: busyRef.current
     })
   }
 
-  const consumePendingResponse = (turn?: number) => {
+  const consumePendingResponse = (turn?: TurnWindow) => {
     const all = $messages.get()
-    const messages = turn === undefined ? all : throughTurn(all, turn, continuesTurn)
+    const messages = inTurnWindow(all, turn)
     const last = messages.findLast(m => m.role === 'assistant' && !m.hidden)
 
     if (last) {
@@ -300,11 +306,51 @@ export function useComposerVoice({
 
   /** A GPT-Live delegation → Hermes turn. The bubble and the persisted row are
    *  what the user said; the transcript window rides the model input only. */
-  const submitLiveDelegation = async (text: string, voiceContext: string) => {
+  const submitLiveDelegation = async (text: string, voiceContext: string): Promise<LiveAdmission> => {
     triggerHaptic('submit')
     resetBrowseState(sessionId)
     clearDraftForVoice()
-    await submitFromVoice(() => onSubmit(text, { surface: 'voice-live', voiceContext }))
+    // The owner admission this send got: the receipt names the submission_id it was sent under.
+    const submissionId = randomUuid()
+    let admissionId: null | string = null
+
+    const stop = observeCanonicalAdmissions((admission, _status, submission) => {
+      if (submission === submissionId) {
+        admissionId = admission
+      }
+    })
+
+    const accepted = await submitFromVoice(() =>
+      onSubmit(text, { submission_id: submissionId, surface: 'voice-live', voiceContext })
+    ).finally(stop)
+
+    return accepted === true ? { admissionId } : false
+  }
+
+  // The session's turn starts while a call is up: each live delegation's reply is its admission's turn.
+  const turnStartsRef = useRef<TurnStart[]>([])
+
+  // eslint-disable-next-line hermes-desktop/no-atom-mirrored-ref -- an append-only log of turn starts the listener fills, not an atom mirror
+  useEffect(() => {
+    const starts: TurnStart[] = []
+    turnStartsRef.current = starts
+
+    return voiceConversationActive && sessionId ? watchTurnStarts(sessionId, starts) : undefined
+  }, [sessionId, voiceConversationActive])
+
+  /** The owner's receipt status of `admissionId` (`prompt.receipt`), null when it cannot be read. */
+  const admissionStatus = async (admissionId: string): Promise<null | string> => {
+    if (!requestGateway || !sessionId) {
+      return null
+    }
+
+    const receipt = await requestGateway('prompt.receipt', { admission_id: admissionId, session_id: sessionId }).catch(
+      () => null
+    )
+
+    const status = (receipt as null | { status?: unknown })?.status
+
+    return typeof status === 'string' ? status : null
   }
 
   /** Recent text turns of this chat, as the live voice model's startup history. */
@@ -560,9 +606,10 @@ export function useComposerVoice({
     onSteer: onSteer ? (text, steerMode = 'interrupt') => onSteer(text, steerMode, spokenAside('live')) : undefined,
     beginSpokenLine,
     onSubmit: submitLiveDelegation,
+    admissionStatus,
     pendingResponse: pendingTurnResponse,
     seedHistory: seedLiveHistory,
-    turnCount: () => userTurnCount($messages.get(), continuesTurn)
+    turnStarts: () => turnStartsRef.current
   })
 
   // Chained Voice Chat's waveform is the shared mic's level; its live words are the turn's live STT.

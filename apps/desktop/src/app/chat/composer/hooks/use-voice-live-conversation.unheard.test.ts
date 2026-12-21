@@ -358,6 +358,30 @@ it('every hand-off gets its own retry, and the next request hears of every sente
   act(() => handlers.onSpeechUnheard?.(idOf(session.speak, 'Task one is open.'), 'd4', 'Task one is open.'))
   await wait(4_000)
   expect(said('d4')).toEqual([['d4', 'Task one is open.']])
+
+  // A Stop that fails: the chat marks the reply stopped, then restores the running turn. Delivery
+  // pauses meanwhile and resumes from what was not said, without repeating what was.
+  act(() => {
+    void handlers.onDelegation('d5', [{ endMs: 51, speaker: 'user', startMs: 50, text: 'list my notes' }])
+  })
+  hook.rerender({ busy: true })
+  await wait(3_000)
+  state.reply = voiceReply(true, ['a-50', 'Note one is short. Note two'])
+  await wait(400)
+  state.reply = { ...voiceReply(false, ['a-50', 'Note one is short. Note two']), stopped: true }
+  hook.rerender({ busy: false })
+  await wait(400)
+  state.reply = voiceReply(true, ['a-50', 'Note one is short. Note two is long. Note'])
+  hook.rerender({ busy: true })
+  await wait(400)
+  state.reply = voiceReply(false, ['a-50', 'Note one is short. Note two is long. Note three is new.'])
+  hook.rerender({ busy: false })
+  await wait(4_000)
+  expect(said('d5').flatMap(([, text]) => String(text).split(/(?<=\.) /))).toEqual([
+    'Note one is short.',
+    'Note two is long.',
+    'Note three is new.'
+  ])
 })
 
 it('a finished answer of several paragraphs ending without punctuation is handed over once, whole', async () => {

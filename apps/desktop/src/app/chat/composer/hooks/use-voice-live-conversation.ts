@@ -1043,12 +1043,19 @@ export function useVoiceLiveConversation({
     }
 
     /** The user stopped the turn from the chat (Desktop Stop): nothing more of its answer is said
-     *  and nothing is retried. The ledger, hand-off records, retry timer and queued speech go. */
-    const stoppedFromChat = () => {
-      forgetUnsaid()
-      latest.current.consumePendingResponse()
-      setDelegation(null)
-      refreshStatus()
+     *  and nothing is retried. Delivery pauses at once (hand-off records, retry timer and queued
+     *  speech go); once the stop holds (the turn stays idle) the ledger and the delegation go too.
+     *  A Stop that fails restores the running turn, and delivery resumes from what was not said. */
+    const stoppedFromChat = (settled: boolean) => {
+      cancelReoffer()
+      session.dropQueuedSpeech?.()
+
+      if (settled) {
+        forgetUnsaid()
+        latest.current.consumePendingResponse()
+        setDelegation(null)
+        refreshStatus()
+      }
     }
 
     const tick = () => {
@@ -1068,7 +1075,7 @@ export function useVoiceLiveConversation({
       const pending = latest.current.pendingResponse()
 
       if (pending?.stopped) {
-        stoppedFromChat()
+        stoppedFromChat(idleSettled)
 
         return
       }
@@ -1117,6 +1124,7 @@ export function useVoiceLiveConversation({
     activeDelegation,
     askedCard,
     busy,
+    cancelReoffer,
     corrections,
     finishedNote,
     forgetUnsaid,

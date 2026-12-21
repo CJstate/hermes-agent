@@ -13,6 +13,7 @@ import { useVoiceLiveConversation } from './use-voice-live-conversation'
 // transport (its hand-offs carry the explicit request).
 
 const transport = vi.hoisted(() => ({
+  dropped: 0,
   handlers: [] as VoiceLiveHandlers[],
   speak: [] as [null | string, string][]
 }))
@@ -22,6 +23,7 @@ vi.mock('@/lib/gemini-live', () => ({
     activeDelegationId: null | string = null
     close = vi.fn()
     connected = true
+    dropQueuedSpeech = vi.fn(() => (transport.dropped += 1))
     instruct = vi.fn()
     progress = vi.fn()
     sessionId: null | string = null
@@ -132,59 +134,68 @@ describe('Live voice: busy_input_mode keeps a running turn for a newer request',
     expect(onInterrupt).not.toHaveBeenCalled()
   })
 
+  /** A call in a fake chat (real turn bounds and reply collection) whose voice handed off A, running. */
+  async function queuedChat() {
+    const continuesTurn = (message: ChatMessage) => message.voiceAside === true
+    const chat = { messages: [] as ChatMessage[], spoken: null as null | string }
+    const slice = (turn?: number) => (turn === undefined ? chat.messages : throughTurn(chat.messages, turn, continuesTurn))
+    const onSubmit = vi.fn()
+    const onInterrupt = vi.fn()
+
+    const hook = renderHook(
+      ({ busy }: { busy: boolean }) =>
+        useVoiceLiveConversation({
+          busy,
+          busyInputMode: 'queue',
+          consumePendingResponse: turn => {
+            chat.spoken = slice(turn).findLast(message => message.role === 'assistant')?.id ?? chat.spoken
+          },
+          enabled: true,
+          mode: 'gemini-live',
+          onInterrupt,
+          onSubmit,
+          pendingResponse: turn => collectUnspokenTurnSpeech(slice(turn), chat.spoken, continuesTurn),
+          seedHistory: () => [],
+          turnCount: () => userTurnCount(chat.messages, continuesTurn)
+        }),
+      { initialProps: { busy: false } }
+    )
+
+    await act(async () => {
+      await hook.result.current.start()
+    })
+    const handlers = transport.handlers[0]
+    const heard = [{ endMs: 1_000, speaker: 'user' as const, startMs: 0, text: 'Run the slow build' }]
+    const push = (id: string, role: 'assistant' | 'user', text: string) =>
+      chat.messages.push({ id, parts: [{ text, type: 'text' }], role } as ChatMessage)
+    const wait = (ms: number) => act(() => void vi.advanceTimersByTime(ms))
+    const handOff = (id: string, request: string) =>
+      act(async () => {
+        void handlers.onDelegation(id, heard, { action: 'ask', request })
+        await Promise.resolve()
+      })
+    const said = (id: string) => transport.speak.filter(([to]) => to === id).map(([, text]) => text).join(' ')
+
+    await handOff('del-1', 'Run the slow build')
+    push('u-a', 'user', 'Run the slow build')
+    hook.rerender({ busy: true })
+    await wait(500)
+
+    return { handOff, handlers, hook, onInterrupt, onSubmit, push, said, wait }
+  }
+
   // A queued request never takes the running turn's answer, nor settles before its own turn runs:
   // A answers after B queued (then a quiet gap, or B's turn at once), then B answers.
   it.each(['a quiet gap', 'no gap'])('each queued turn is spoken under its own delegation (%s)', async gap => {
     vi.useFakeTimers()
 
     try {
-      const continuesTurn = (message: ChatMessage) => message.voiceAside === true
-      const chat = { messages: [] as ChatMessage[], spoken: null as null | string }
-      const row = (id: string, role: 'assistant' | 'user', text: string) =>
-        ({ id, parts: [{ text, type: 'text' }], role }) as ChatMessage
-      const slice = (turn?: number) => (turn === undefined ? chat.messages : throughTurn(chat.messages, turn, continuesTurn))
-      const onSubmit = vi.fn()
-      const onInterrupt = vi.fn()
-
-      const hook = renderHook(
-        ({ busy }: { busy: boolean }) =>
-          useVoiceLiveConversation({
-            busy,
-            busyInputMode: 'queue',
-            consumePendingResponse: turn => {
-              chat.spoken = slice(turn).findLast(message => message.role === 'assistant')?.id ?? chat.spoken
-            },
-            enabled: true,
-            mode: 'gemini-live',
-            onInterrupt,
-            onSubmit,
-            pendingResponse: turn => collectUnspokenTurnSpeech(slice(turn), chat.spoken, continuesTurn),
-            seedHistory: () => [],
-            turnCount: () => userTurnCount(chat.messages, continuesTurn)
-          }),
-        { initialProps: { busy: false } }
-      )
-
-      await act(async () => {
-        await hook.result.current.start()
-      })
-      const handlers = transport.handlers[0]
-      const heard = [{ endMs: 1_000, speaker: 'user' as const, startMs: 0, text: 'Run the slow build' }]
-      const wait = (ms: number) => act(() => void vi.advanceTimersByTime(ms))
-
-      act(() => {
-        void handlers.onDelegation('del-1', heard, { action: 'ask', request: 'Run the slow build' })
-      })
-      chat.messages.push(row('u-a', 'user', 'Run the slow build'))
-      hook.rerender({ busy: true })
-      await wait(500)
-      await act(async () => {
-        void handlers.onDelegation('del-2', heard, { action: 'ask', request: 'And also run the linter' })
-        await Promise.resolve()
-      })
+      const { handOff, hook, onInterrupt, onSubmit, push, said, wait } = await queuedChat()
+      await handOff('del-2', 'And also run the linter')
       await wait(500)
 
-      chat.messages.push(row('a-1', 'assistant', 'The build passed.'))
+      push('a-1', 'assistant', 'The build passed.')
+      transport.dropped = 0
 
       if (gap === 'a quiet gap') {
         hook.rerender({ busy: false })
@@ -192,20 +203,53 @@ describe('Live voice: busy_input_mode keeps a running turn for a newer request',
       }
 
       // B's queued turn runs: its row, then its answer.
-      chat.messages.push(row('u-b', 'user', 'And also run the linter'))
+      push('u-b', 'user', 'And also run the linter')
       hook.rerender({ busy: true })
       await wait(3_000)
-      chat.messages.push(row('b-1', 'assistant', 'The linter is clean.'))
+      push('b-1', 'assistant', 'The linter is clean.')
       hook.rerender({ busy: false })
       await wait(5_000)
 
       expect(onInterrupt).not.toHaveBeenCalled()
       expect(onSubmit).toHaveBeenCalledTimes(2)
-      const said = (id: string) => transport.speak.filter(([to]) => to === id).map(([, text]) => text).join(' ')
       expect(said('del-1')).toContain('The build passed.')
       expect(said('del-1')).not.toContain('linter')
       expect(said('del-2')).toContain('The linter is clean.')
       expect(said('del-2')).not.toContain('build passed')
+      // The finished answer handed to the transport is never dropped when the next turn takes over.
+      expect(transport.dropped).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  // C queued after B's row showed, while A still holds the call (its answer waits for quiet): C's
+  // turn is the one after B's, so B's answer window never takes C's answer.
+  it('a request queued after a queued row showed gets the next turn', async () => {
+    vi.useFakeTimers()
+
+    try {
+      const { handOff, handlers, hook, push, said, wait } = await queuedChat()
+      await handOff('del-2', 'And also run the linter')
+      push('a-1', 'assistant', 'The build passed.')
+      act(() => handlers.onSpeakingChange?.(true))
+      push('u-b', 'user', 'And also run the linter')
+      await wait(500)
+      await handOff('del-3', 'Then deploy it')
+      act(() => handlers.onSpeakingChange?.(false))
+      await wait(3_000)
+
+      push('b-1', 'assistant', 'The linter is clean.')
+      push('u-c', 'user', 'Then deploy it')
+      await wait(3_000)
+      push('c-1', 'assistant', 'Deployed.')
+      hook.rerender({ busy: false })
+      await wait(5_000)
+
+      expect(said('del-1')).toContain('The build passed.')
+      expect(said('del-2')).toContain('The linter is clean.')
+      expect(said('del-2')).not.toContain('Deployed')
+      expect(said('del-3')).toContain('Deployed.')
     } finally {
       vi.useRealTimers()
     }

@@ -798,7 +798,9 @@ export function useVoiceLiveConversation({
           // Queued behind the voice's running turn: that turn keeps the call (its answer is said under
           // its own delegation) and this request takes over once its own turn begins.
           if (busyRef.current && keepsTurn && delegationRef.current && turns !== undefined) {
-            const turn = Math.max(turns, activeTurnRef.current) + queuedRef.current.length + 1
+            // After every turn already started or assigned (a queued row may show before its request
+            // takes the call over).
+            const turn = Math.max(turns, activeTurnRef.current, queuedRef.current.at(-1)?.turn ?? 0) + 1
             queuedRef.current.push({ id: delegationId, request, turn })
             taskInCallRef.current = true
             floor.touch(Date.now())
@@ -1048,7 +1050,9 @@ export function useVoiceLiveConversation({
       setDelegation(next.id)
       activeTurnRef.current = next.turn
       runningRequestRef.current = next.request
-      forgetUnsaid()
+      // The finished answer may still be playing or waiting in the transport: only the hook's own
+      // sentence tracking starts over.
+      ledger.clear()
       progressNoteRef.current = null
       sentNoteRef.current = null
       turnObservedRef.current = false
@@ -1129,7 +1133,6 @@ export function useVoiceLiveConversation({
     busy,
     corrections,
     finishedNote,
-    forgetUnsaid,
     ledger,
     refreshStatus,
     setDelegation,

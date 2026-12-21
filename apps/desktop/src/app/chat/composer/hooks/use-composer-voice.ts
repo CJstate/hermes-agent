@@ -28,6 +28,7 @@ import { clearWakeIndicator, syncWakeIndicatorWithVoice } from '@/lib/wake-indic
 import type { BusyInputMode } from '@/store/busy-input-mode'
 import { $voiceConversationStartRequest, isFreshDraftScope, takeVoiceConversationStart } from '@/store/composer'
 import { resetBrowseState } from '@/store/composer-input-history'
+import { serverOwnsComposerQueue } from '@/store/composer-queue'
 import { recordFeatureUse } from '@/store/desktop-metrics'
 import { notify, notifyError } from '@/store/notifications'
 import { requestRoute } from '@/store/recovery-requests'
@@ -534,7 +535,8 @@ export function useComposerVoice({
     voicePrompts,
     beforeMicOpen: () => wakePauseBarrierRef.current ?? undefined,
     busy,
-    busyInputMode,
+    // A legacy gateway keeps its queue in the renderer and refuses a busy send: keep the interrupt there.
+    busyInputMode: serverOwnsComposerQueue(sessionId ?? sessionKey) ? busyInputMode : null,
     consumePendingResponse,
     enabled: voiceConversationActive && activeLiveMode !== null,
     mode: activeLiveMode ?? 'gpt-live',

@@ -40,13 +40,11 @@ describe('Live voice: busy_input_mode keeps a running turn for a newer request',
   })
   afterEach(cleanup)
 
-  it.each([
-    ['steer', 1, 1],
-    ['queue', 0, 2]
-  ] as const)('busy_input_mode %s never interrupts the running turn', async (busyInputMode, steers, submits) => {
+  /** A call whose voice handed off `Run the slow build`, now running (busy). */
+  async function runningCall(busyInputMode: 'queue' | 'steer', accepted: boolean) {
     const onSubmit = vi.fn()
     const onInterrupt = vi.fn()
-    const onSteer = vi.fn(() => true)
+    const onSteer = vi.fn(() => accepted)
 
     const hook = renderHook(
       ({ busy }: { busy: boolean }) =>
@@ -75,10 +73,24 @@ describe('Live voice: busy_input_mode keeps a running turn for a newer request',
       void handlers.onDelegation('del-1', heard, { action: 'ask', request: 'Run the slow build' })
     })
     hook.rerender({ busy: true })
-    await act(async () => {
-      void handlers.onDelegation('del-2', heard, { action: 'ask', request: 'And also run the linter' })
-      await Promise.resolve()
-    })
+
+    const handOff = (id: string) =>
+      act(async () => {
+        void handlers.onDelegation(id, heard, { action: 'ask', request: 'And also run the linter' })
+        await Promise.resolve()
+      })
+
+    return { handOff, onInterrupt, onSteer, onSubmit }
+  }
+
+  // A refused steer is a fresh request, still without the interrupt.
+  it.each([
+    ['steer', true, 1, 1],
+    ['steer', false, 1, 2],
+    ['queue', true, 0, 2]
+  ] as const)('busy_input_mode %s (steer accepted: %s) never interrupts the running turn', async (mode, accepted, steers, submits) => {
+    const { handOff, onInterrupt, onSteer, onSubmit } = await runningCall(mode, accepted)
+    await handOff('del-2')
 
     expect(onInterrupt).not.toHaveBeenCalled()
     expect(onSteer).toHaveBeenCalledTimes(steers)
@@ -88,5 +100,16 @@ describe('Live voice: busy_input_mode keeps a running turn for a newer request',
     }
 
     expect(onSubmit).toHaveBeenCalledTimes(submits)
+  })
+
+  // Gemini can hand one request off twice: the steered follow-up is the running request then.
+  it('a repeated hand-off of a steered request is not steered twice', async () => {
+    const { handOff, onInterrupt, onSteer, onSubmit } = await runningCall('steer', true)
+    await handOff('del-2')
+    await handOff('del-3')
+
+    expect(onSteer).toHaveBeenCalledTimes(1)
+    expect(onSubmit).toHaveBeenCalledTimes(1)
+    expect(onInterrupt).not.toHaveBeenCalled()
   })
 })

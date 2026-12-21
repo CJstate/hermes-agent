@@ -463,6 +463,17 @@ export function useVoiceLiveConversation({
 
       if (action === 'steer' && busyRef.current && steer) {
         redirectRunningTurn(steer, prompt, generation, submit)
+      } else if (
+        action === 'ask' &&
+        latest.current.busyInputMode === 'steer' &&
+        busyRef.current &&
+        delegationRef.current &&
+        steer
+      ) {
+        // busy_input_mode steer: a newer request joins the voice's running turn (#142410). Tracked
+        // as the running request, so Gemini's repeated hand-off of it is not steered twice.
+        runningRequestRef.current = request
+        redirectRunningTurn(text => steer(text, 'steer'), prompt, generation, submit)
       } else if (action === 'aside' && busyRef.current && delegationRef.current && note) {
         return noteRunningTurn(note, prompt, generation, submit)
       } else {
@@ -738,20 +749,11 @@ export function useVoiceLiveConversation({
 
         const request = requestKey(options?.request)
 
-        let steerTried = false
-
         const submit = () => {
           // A newer request supersedes an in-flight turn: stop it so the answer the voice speaks is
           // for what the user asked last. busy_input_mode steer/queue keeps the turn (and its tool
-          // call) running: steer joins the voice's turn, else the busy submit queues it (#142410).
+          // call) running; the busy submit queues the request behind it (#142410).
           const busyMode = latest.current.busyInputMode
-          const steer = latest.current.onSteer
-
-          if (busyRef.current && busyMode === 'steer' && steer && delegationRef.current && !steerTried) {
-            steerTried = true
-
-            return redirectRunningTurn(text => steer(text, 'steer'), prompt, generation, submit)
-          }
 
           if (busyRef.current && busyMode !== 'steer' && busyMode !== 'queue') {
             void latest.current.onInterrupt?.()

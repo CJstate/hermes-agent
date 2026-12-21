@@ -706,17 +706,32 @@ describe('Live voice: each queued request is its own owner admission', () => {
     expect(onSubmit).toHaveBeenCalledTimes(1)
   })
 
-  it('a hang-up while an aside is judged submits nothing', async () => {
+  it.each(['hang-up', 'cancel'] as const)('a %s while an aside is judged submits nothing', async stop => {
     const { handlersNow, hook, onSubmit } = await runningA()
     await act(async () => {
-      void handlersNow().onDelegation('del-2', [], {
+      const handlers = handlersNow()
+      void handlers.onDelegation('del-2', [], {
         action: 'aside',
         request: 'Actually please also run the linter and report those results'
       })
-      await hook.result.current.end()
+      await (stop === 'hang-up' ? hook.result.current.end() : handlers.onDelegation('del-3', [], { action: 'cancel' }))
     })
 
     expect(onSubmit).toHaveBeenCalledTimes(1)
+  })
+
+  // Two distinct requests in one Gemini functionCalls frame: a newer request is not a cancel, so
+  // both are steered into the running turn.
+  it('two requests in one hand-off frame are both steered', async () => {
+    const onSteer = vi.fn(async (_text: string) => true)
+    const { handlersNow } = await runningA({ busyInputMode: 'steer', onSteer })
+    await act(async () => {
+      const handlers = handlersNow()
+      void handlers.onDelegation('del-2', [], { action: 'ask', request: 'Also check Linux builds' })
+      void handlers.onDelegation('del-3', [], { action: 'ask', request: 'Also check Windows builds' })
+    })
+
+    expect(onSteer.mock.calls.map(([text]) => text)).toEqual(['Also check Linux builds', 'Also check Windows builds'])
   })
 
   // A finished typed reply is never the next voice request's "not heard yet" context, and a typed

@@ -263,8 +263,9 @@ export function useVoiceLiveConversation({
    *  given a request, that request running or still waiting. A new call can reuse a delegation id
    *  (`recovered_1`), so ids never prove it: every continuation checks this before touching state. */
   const stillOwns = useCallback(
-    (session: null | VoiceLiveTransport, entry?: null | QueuedDelegation) =>
+    (session: null | VoiceLiveTransport, entry?: null | QueuedDelegation, epoch?: number) =>
       sessionRef.current === session &&
+      (epoch === undefined || cancelEpochRef.current === epoch) &&
       (entry === undefined ||
         (entry !== null && (activeEntryRef.current === entry || queuedRef.current.includes(entry)))),
     []
@@ -293,6 +294,10 @@ export function useVoiceLiveConversation({
   const floorRef = useRef(initialFloor)
   // Bumped by every delegation: a steer refused after a newer request or a cancel must not resubmit.
   const delegationGenRef = useRef(0)
+  // Bumped only by what stops the user's requests: a spoken cancel, a hang-up, a Stop. A deferred
+  // continuation snapshots it when it starts and acts only if it is unchanged (delegationGenRef
+  // means a newer request superseded one, a different thing).
+  const cancelEpochRef = useRef(0)
   // This call has handed Hermes a task: a status question is about it.
   const taskInCallRef = useRef(false)
   // The last user words a delegation took (`delegationPrompt`'s `delegatedThrough`): a later request
@@ -602,6 +607,7 @@ export function useVoiceLiveConversation({
 
   const end = useCallback(async () => {
     startEpochRef.current += 1
+    cancelEpochRef.current += 1
     startingRef.current = false
 
     if (utteranceTimerRef.current) {
@@ -664,12 +670,14 @@ export function useVoiceLiveConversation({
       // and sending it again would run it twice. The call and the generation decide, never whether
       // the turn it corrected still holds the call: one that finished meanwhile still gets its fresh
       // request, so the words are never lost.
+      const epoch = cancelEpochRef.current
       void Promise.resolve()
-        // Deferred a tick: a hang-up or a cancel in between means it is never sent.
-        .then(() => (delegationGenRef.current === generation && stillOwns(session) ? steer(prompt) : undefined))
+        // Deferred a tick: a hang-up or a cancel in between means it is never sent (a second request
+        // in the same frame does not: it is not a cancel).
+        .then(() => (stillOwns(session, undefined, epoch) ? steer(prompt) : undefined))
         .then(
           accepted => {
-            if (delegationGenRef.current === generation && accepted === false && stillOwns(session)) {
+            if (delegationGenRef.current === generation && accepted === false && stillOwns(session, undefined, epoch)) {
               submit()
             }
           },
@@ -736,11 +744,13 @@ export function useVoiceLiveConversation({
     ) => {
       idleHoldMsRef.current = STEER_SETTLE_MS
       // Keep GPT-Live's queued reading on hold until a refused note has replaced the request. Like a
-      // steer, the call and the generation decide (the noted turn may have finished meanwhile).
+      // steer, the call, no cancel since, and the generation decide (the noted turn may have
+      // finished meanwhile).
+      const epoch = cancelEpochRef.current
       return Promise.resolve(note(prompt))
         .catch(() => false)
         .then(accepted => {
-          if (!stillOwns(session) || delegationGenRef.current !== generation) {
+          if (!stillOwns(session, undefined, epoch) || delegationGenRef.current !== generation) {
             return
           }
 
@@ -764,20 +774,20 @@ export function useVoiceLiveConversation({
     /** Words the voice did not hand off (GPT-Live keeps a correction to the task in its own
      *  transcript): never ones that answered the card, and they concern the task only while it is
      *  open, or when they broke into its result. */
-    const asideForTask = async (utterance: number, request: string) => {
+    const asideForTask = async (utterance: number, request: string, epoch: number) => {
       const answeredCard = askedCard.claim(utterance, request)
       const answered = answeredCard && (await answeredCard)
 
-      // Judged after an await: an ended call's aside concerns nothing (ignored, nothing touched).
-      return stillOwns(session) && !answered && corrections.concernsTask(request, asideView)
+      // Judged after an await: an ended or cancelled call's aside concerns nothing (ignored).
+      return stillOwns(session, undefined, epoch) && !answered && corrections.concernsTask(request, asideView)
     }
 
     /** Settle the words' claim on the card the turn is blocked on: true when they answered it (taken
      *  through `through`) or the call ended meanwhile (nothing of it is touched then). */
-    const cardHandled = async (claim: Promise<boolean>, through: typeof delegatedThroughRef.current) => {
+    const cardHandled = async (claim: Promise<boolean>, through: typeof delegatedThroughRef.current, epoch: number) => {
       const answered = await claim
 
-      if (!stillOwns(session)) {
+      if (!stillOwns(session, undefined, epoch)) {
         return true
       }
 
@@ -937,6 +947,8 @@ export function useVoiceLiveConversation({
 
         const utterance = options?.utterance ?? utteranceIdRef.current
         const { heard, owned } = heardForDelegation(context)
+        // Snapshot before any await: a spoken cancel or a hang-up meanwhile takes this one too.
+        const epoch = cancelEpochRef.current
 
         // The chat shows what the user said, never the voice's rewrite of it (that reaches the model).
         const { prompt: said, restatement } = delegationTurn(
@@ -950,11 +962,11 @@ export function useVoiceLiveConversation({
           options?.action === 'aside'
             ? // Judged whole: "Use Rome. How's it going?" is a change even though "Use Rome." alone is
               // too short to read as one; Hermes still gets only the change (heardPrompt).
-              !(await asideForTask(utterance, options.request ?? ''))
+              !(await asideForTask(utterance, options.request ?? '', epoch))
             : notForHermes(heardPrompt, options?.action)
 
         // The aside judgement may have awaited: a call that ended meanwhile takes nothing more.
-        if (ignored || !stillOwns(session)) {
+        if (ignored || !stillOwns(session, undefined, epoch)) {
           // The voice answers a status question itself: those words are handled, never the next
           // request's. An aside that is not about the task may be half of a new request, so it stays.
           if (options?.action !== 'aside') {
@@ -967,6 +979,7 @@ export function useVoiceLiveConversation({
         const generation = ++delegationGenRef.current
 
         if (options?.action === 'cancel') {
+          cancelEpochRef.current += 1
           // "Cancel that" is taken: it never opens the next request.
           delegatedThroughRef.current = delegationPrompt(context, delegatedThroughRef.current).through
           cancelRunning()
@@ -987,7 +1000,7 @@ export function useVoiceLiveConversation({
         // "The second one." / "Yes, go ahead." answers the card the turn is blocked on, not a new task.
         const answering = askedCard.claim(utterance, heard.prompt || heardPrompt)
 
-        if (answering && (await cardHandled(answering, heard.through))) {
+        if (answering && (await cardHandled(answering, heard.through, epoch))) {
           return
         }
 
@@ -1002,7 +1015,7 @@ export function useVoiceLiveConversation({
         if (stopOnly) {
           await new Promise(resolve => window.setTimeout(resolve, UTTERANCE_SETTLE_MS))
 
-          if (!stillOwns(session)) {
+          if (!stillOwns(session, undefined, epoch)) {
             return
           }
 

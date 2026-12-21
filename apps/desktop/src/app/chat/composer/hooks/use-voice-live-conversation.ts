@@ -30,6 +30,7 @@ import { LiveAskedCard } from './live-voice-asked-card'
 import { LiveVoiceCaptions } from './live-voice-captions'
 import { LiveVoiceCorrections, type PendingVoiceResponse } from './live-voice-corrections'
 import { LiveFinishedNote } from './live-voice-finished-note'
+import { LiveHandOffs } from './live-voice-handoffs'
 import { answeredByVoice, delegationPrompt, delegationTurn, requestKey } from './live-voice-prompt'
 import { micError } from './use-mic-recorder'
 import type { ConversationStatus } from './use-voice-conversation'
@@ -237,16 +238,9 @@ export function useVoiceLiveConversation({
   // Hermes' reply is playing: later sentences follow it without waiting for silence, until the
   // user speaks over it (then the voice answers them first, and the rest waits for quiet).
   const resultFlowingRef = useRef(false)
-  // What this delegation's reply handed the voice, per hand-off, and the delegation that settled
-  // after handing its answer over: a reading the voice never started is offered again, once.
-  const handedRef = useRef<{ content: string; sentences: string[] }[]>([])
-  const settledSpokenRef = useRef<null | string>(null)
-  // The request generation (`delegationGenRef`) already offered once more: GPT-Live's aside
-  // fallback reuses a delegation id for a new request, which gets its own retry.
-  const reofferedGenRef = useRef<null | number>(null)
-  // Un-marked for a retry while nothing else of the reply was still queued: voice output before the
-  // retry goes out can only be that reading starting late, so they count as said again.
-  const unmarkedRef = useRef<string[]>([])
+  // What became of each hand-off of this request's reply (live-voice-handoffs.ts): one retry each
+  // for a reading the voice never started, and what the next request is told was not heard.
+  const [handOffs] = useState(() => new LiveHandOffs())
   // The user spoke since the last hand-off: what the voice says next answers them, not that reading.
   const userSpokeSinceHandOffRef = useRef(false)
   const reofferTimerRef = useRef<null | number>(null)
@@ -357,21 +351,22 @@ export function useVoiceLiveConversation({
       return []
     }
 
-    return ledger.unsaid(replySentences(response.text, { final: true, sealed: true }))
-  }, [corrections, ledger])
+    return handOffs.notHeard(replySentences(response.text, { final: true, sealed: true }))
+  }, [corrections, handOffs])
 
   /** The request was replaced (a redirect, a cancel, a newer request): nothing of its reply is
    *  said from here, including what the transport still holds for the voice to read. */
-  const cancelReoffer = useCallback(() => {
-    handedRef.current = []
-    unmarkedRef.current = []
-    settledSpokenRef.current = null
-
+  const stopRetryTimer = useCallback(() => {
     if (reofferTimerRef.current !== null) {
       window.clearInterval(reofferTimerRef.current)
       reofferTimerRef.current = null
     }
   }, [])
+
+  const cancelReoffer = useCallback(() => {
+    handOffs.clear()
+    stopRetryTimer()
+  }, [handOffs, stopRetryTimer])
 
   const forgetUnsaid = useCallback(() => {
     ledger.clear()
@@ -576,40 +571,17 @@ export function useVoiceLiveConversation({
         }
       }
 
-    /** The voice is producing output (audio or its transcript) while a settled answer's retry
-     *  waits: the original reading started late, so the retry is dropped. Output after the user
-     *  spoke answers them (a status question): the retry waits for quiet instead. */
-    const voiceOutput = () => {
-      if (userSpokeSinceHandOffRef.current) {
+    /** The voice produced output (audio, or a transcript fragment with words in it) while timed-out
+     *  hand-offs wait for their retry and nothing else is in flight: their reading started late, so
+     *  they were heard after all. Output after the user spoke answers them (a status question): the
+     *  retry still comes, in quiet. */
+    const voiceOutput = (text?: string) => {
+      if ((text !== undefined && !text.trim()) || userSpokeSinceHandOffRef.current || handOffs.inFlight) {
         return
       }
 
-      ledger.mark(unmarkedRef.current)
-      unmarkedRef.current = []
-
-      if (reofferTimerRef.current !== null) {
-        cancelReoffer()
-      }
-    }
-
-    /** This delegation's hand-offs a reading holds, oldest first: the reading is them, in order,
-     *  joined (with any other text the voice was handed). Queued hand-offs come after it. */
-    const handOffsIn = (content: string) => {
-      const found: typeof handedRef.current = []
-      let from = 0
-
-      for (const handed of handedRef.current) {
-        const at = content.indexOf(handed.content, from)
-
-        if (at < 0) {
-          continue
-        }
-
-        found.push(handed)
-        from = at + handed.content.length
-      }
-
-      return found
+      ledger.mark(handOffs.heardLate().flatMap(record => (record.unmarked ? record.sentences : [])))
+      stopRetryTimer()
     }
 
     const handlers: VoiceLiveHandlers = {
@@ -619,7 +591,7 @@ export function useVoiceLiveConversation({
       // transcript once the utterance settles.
       onTranscript: whileCurrent(fragment => {
         if (fragment.speaker !== 'user') {
-          voiceOutput()
+          voiceOutput(fragment.text)
           spokenLines.voiceSaid(fragment)
 
           return
@@ -862,54 +834,40 @@ export function useVoiceLiveConversation({
         levelStore.set(speaking ? 0.6 : 0)
         refreshStatus()
       }),
-      // The voice never started a reading of Hermes' answer: offer it again, once, when the floor
-      // is free. Still driving: its sentences are un-marked, so the reply hands them over again in
-      // order. Settled: it is said again as it was. A newer request (forgetUnsaid) drops it.
-      // The voice started a reading: its hand-offs are heard, never offered again. A hand-off still
-      // queued behind it stays retryable until its own reading starts.
-      onSpeechHeard: whileCurrent((delegationId, content) => {
-        if (delegationId && delegationRef.current === delegationId) {
-          const heard = handOffsIn(content)
-          handedRef.current = handedRef.current.filter(handed => !heard.includes(handed))
-        }
-      }),
-      onSpeechUnheard: whileCurrent((delegationId, content) => {
-        if (!delegationId || reofferedGenRef.current === delegationGenRef.current) {
+      // Which hand-offs' readings the voice started (voice-live-commentary.ts).
+      onSpeechHeard: whileCurrent(ids => handOffs.heard(ids)),
+      // Hand-offs whose reading the voice never started get one retry each, when the floor is free.
+      // Still driving: their sentences are un-marked, so the reply hands them over again in order.
+      // Settled: they are said again as they were. A newer request (forgetUnsaid) drops them.
+      onSpeechUnheard: whileCurrent((ids, delegationId) => {
+        const retryable = handOffs.unheard(ids)
+
+        if (!retryable.length || !delegationId) {
           return
         }
 
         if (delegationRef.current === delegationId) {
-          const unheard = handOffsIn(content)
-
-          if (unheard.length) {
-            reofferedGenRef.current = delegationGenRef.current
-            ledger.unmark(unheard.flatMap(handed => handed.sentences))
-            handedRef.current = handedRef.current.filter(handed => !unheard.includes(handed))
-            // A hand-off still queued behind it makes later output ambiguous: then it is retried.
-            unmarkedRef.current = handedRef.current.length ? [] : unheard.flatMap(handed => handed.sentences)
-            resultFlowingRef.current = false
-          }
+          retryable.forEach(record => (record.unmarked = true))
+          ledger.unmark(retryable.flatMap(record => record.sentences))
+          resultFlowingRef.current = false
 
           return
         }
 
-        if (delegationRef.current !== null || settledSpokenRef.current !== delegationId || !content.trim()) {
+        if (delegationRef.current !== null || reofferTimerRef.current !== null) {
           return
-        }
-
-        reofferedGenRef.current = delegationGenRef.current
-
-        if (reofferTimerRef.current !== null) {
-          window.clearInterval(reofferTimerRef.current)
         }
 
         reofferTimerRef.current = window.setInterval(() => {
-          if (sessionRef.current !== session || delegationRef.current !== null || settledSpokenRef.current !== delegationId) {
-            cancelReoffer()
+          const waiting = handOffs.waiting()
+
+          if (sessionRef.current !== session || delegationRef.current !== null || !waiting.length) {
+            stopRetryTimer()
           } else if (floorRef.current.free(Date.now())) {
-            cancelReoffer()
+            stopRetryTimer()
             userSpokeSinceHandOffRef.current = false
-            session.speak(delegationId, content)
+            const content = waiting.map(record => record.content).join(' ')
+            handOffs.handed(session.speak(delegationId, content), content, waiting.flatMap(record => record.sentences))
           }
         }, 200)
       })
@@ -960,17 +918,18 @@ export function useVoiceLiveConversation({
     }
   }, [
     askedCard,
-    cancelReoffer,
     corrections,
     end,
     finishedNote,
     forgetUnsaid,
+    handOffs,
     ledger,
     levelStore,
     micFeed,
     refreshStatus,
     setDelegation,
     spokenLines,
+    stopRetryTimer,
     unheardFinishedAnswer,
     voiceCopy
   ])
@@ -1058,10 +1017,8 @@ export function useVoiceLiveConversation({
       const mayRelease = resultFlowingRef.current ? !floorRef.current.userTalking(now) : floorRef.current.free(now)
 
       if (unsaid.length > 0 && mayRelease) {
-        session.speak(delegationId, unsaid.join(' '))
+        handOffs.handed(session.speak(delegationId, unsaid.join(' ')), unsaid.join(' '), unsaid)
         ledger.mark(unsaid)
-        handedRef.current.push({ content: unsaid.join(' '), sentences: unsaid })
-        unmarkedRef.current = []
         userSpokeSinceHandOffRef.current = false
         resultFlowingRef.current = true
         corrections.resultHandedOff()
@@ -1113,7 +1070,6 @@ export function useVoiceLiveConversation({
 
       if (response) {
         if (driveReply(response, now, idleSettled)) {
-          settledSpokenRef.current = ledger.empty ? null : delegationId
           setDelegation(null)
           finishedNote.schedule(session, delegationId, response.text)
           refreshStatus()
@@ -1146,6 +1102,7 @@ export function useVoiceLiveConversation({
     busy,
     corrections,
     finishedNote,
+    handOffs,
     ledger,
     refreshStatus,
     setDelegation,

@@ -10,6 +10,7 @@ import { useVoiceLiveConversation } from './use-voice-live-conversation'
 // says so (`onSpeechUnheard`): Hermes' finished answer must not be lost with it, nor said twice over.
 
 const transport = vi.hoisted(() => ({
+  handOffs: 0,
   handlers: [] as VoiceLiveHandlers[],
   sessions: [] as { speak: ReturnType<typeof vi.fn> }[]
 }))
@@ -27,7 +28,8 @@ vi.mock('@/lib/voice-live', async importOriginal => {
       progress = vi.fn()
       sessionId: null | string = null
       setMuted = vi.fn()
-      speak = vi.fn()
+      // Like the GPT-Live transport, each hand-off gets an id its reading is reported by.
+      speak = vi.fn(() => ++transport.handOffs)
       think = vi.fn()
       wrapUp = vi.fn()
 
@@ -58,6 +60,13 @@ const voiceReply = (pending: boolean, [id, text]: [string, string]): VoiceReply 
   pending,
   text
 })
+
+/** The id the transport gave the latest hand-off of `content`. */
+const idOf = (speak: ReturnType<typeof vi.fn>, content: string): number[] => {
+  const index = speak.mock.calls.findLastIndex(([, text]) => text === content)
+
+  return [speak.mock.results[index].value as number]
+}
 
 beforeEach(() => {
   transport.handlers.length = 0
@@ -103,9 +112,9 @@ it('a finished answer the voice never started reading is offered once more, and 
   expect(session.speak.mock.calls.filter(([id]) => id === 'd1')).toHaveLength(1)
 
   // The transport gave up on that reading: the voice produced nothing for it.
-  act(() => handlers.onSpeechUnheard?.('d1', 'Lisbon is 14 degrees and clear.'))
+  act(() => handlers.onSpeechUnheard?.(idOf(session.speak, 'Lisbon is 14 degrees and clear.'), 'd1', 'Lisbon is 14 degrees and clear.'))
   await wait(400)
-  act(() => handlers.onSpeechUnheard?.('d1', 'Lisbon is 14 degrees and clear.'))
+  act(() => handlers.onSpeechUnheard?.(idOf(session.speak, 'Lisbon is 14 degrees and clear.'), 'd1', 'Lisbon is 14 degrees and clear.'))
   await wait(2_000)
 
   expect(session.speak.mock.calls.filter(([id]) => id === 'd1')).toEqual([
@@ -123,13 +132,13 @@ it('a finished answer the voice never started reading is offered once more, and 
   reply = voiceReply(true, ['a2', 'Yes. It is'])
   await wait(400)
   // The transport reports which reading the voice started (voice-live-commentary.ts).
-  act(() => handlers.onSpeechHeard?.('d2', 'Yes.'))
+  act(() => handlers.onSpeechHeard?.(idOf(session.speak, 'Yes.')))
   act(() => handlers.onSpeakingChange?.(true))
   await wait(400)
   act(() => handlers.onSpeakingChange?.(false))
   reply = voiceReply(true, ['a2', 'Yes. It is open. Yes. Doors at nine. More'])
   await wait(400)
-  act(() => handlers.onSpeechUnheard?.('d2', 'It is open. Yes. Doors at nine.'))
+  act(() => handlers.onSpeechUnheard?.(idOf(session.speak, 'It is open. Yes. Doors at nine.'), 'd2', 'It is open. Yes. Doors at nine.'))
   await wait(2_000)
 
   expect(session.speak.mock.calls.filter(([id]) => id === 'd2')).toEqual([
@@ -147,12 +156,12 @@ it('a finished answer the voice never started reading is offered once more, and 
   await wait(3_000)
   reply = voiceReply(true, ['a3', 'First sentence. Second'])
   await wait(400)
-  act(() => handlers.onSpeechHeard?.('d3', 'First sentence.'))
+  act(() => handlers.onSpeechHeard?.(idOf(session.speak, 'First sentence.')))
   act(() => handlers.onTranscript?.({ endMs: 7, speaker: 'assistant', startMs: 6, text: 'First' }))
   reply = voiceReply(true, ['a3', 'First sentence. Second sentence. Third'])
   await wait(400)
   act(() => handlers.onTranscript?.({ endMs: 8, speaker: 'assistant', startMs: 7, text: ' sentence.' }))
-  act(() => handlers.onSpeechUnheard?.('d3', 'Second sentence.'))
+  act(() => handlers.onSpeechUnheard?.(idOf(session.speak, 'Second sentence.'), 'd3', 'Second sentence.'))
   await wait(2_000)
 
   expect(session.speak.mock.calls.filter(([id]) => id === 'd3')).toEqual([
@@ -164,6 +173,7 @@ it('a finished answer the voice never started reading is offered once more, and 
 
 async function mountCall() {
   const state = { reply: null as null | VoiceReply }
+  const onSubmit = vi.fn()
   const hook = renderHook(({ busy }) =>
     useVoiceLiveConversation({
       busy,
@@ -171,7 +181,7 @@ async function mountCall() {
         state.reply = null
       },
       enabled: true,
-      onSubmit: vi.fn(),
+      onSubmit,
       pendingResponse: () => state.reply,
       seedHistory: () => []
     }), { initialProps: { busy: false } }
@@ -199,15 +209,15 @@ async function mountCall() {
     await wait(2_000)
   }
 
-  return { answer, handlers, hook, said, state, wait }
+  return { answer, handlers, hook, onSubmit, said, session, state, wait }
 }
 
 it('a retry waiting for quiet is dropped once the original reading starts late, by audio or by transcript alone', async () => {
-  const { answer, handlers, hook, said, state, wait } = await mountCall()
+  const { answer, handlers, hook, said, session, state, wait } = await mountCall()
   const lisbon = 'Lisbon is 14 degrees and clear.'
 
   await answer('d1', 'weather in Lisbon', lisbon, 0)
-  act(() => handlers.onSpeechUnheard?.('d1', lisbon))
+  act(() => handlers.onSpeechUnheard?.(idOf(session.speak, lisbon), 'd1', lisbon))
   // The original reading starts after all: its audio plays, then ends.
   act(() => handlers.onSpeakingChange?.(true))
   await wait(1_000)
@@ -217,7 +227,7 @@ it('a retry waiting for quiet is dropped once the original reading starts late, 
 
   const rome = 'Rome is 20 degrees.'
   await answer('d2', 'and Rome?', rome, 10)
-  act(() => handlers.onSpeechUnheard?.('d2', rome))
+  act(() => handlers.onSpeechUnheard?.(idOf(session.speak, rome), 'd2', rome))
   // Only its transcript shows it (the audio probe missed it).
   act(() => handlers.onTranscript?.({ endMs: 21, speaker: 'assistant', startMs: 20, text: 'Rome is 20 degrees.' }))
   await wait(2_000)
@@ -226,7 +236,7 @@ it('a retry waiting for quiet is dropped once the original reading starts late, 
   // The voice answering the user in between is not that reading: the retry still comes, in quiet.
   const oslo = 'Oslo is 3 degrees.'
   await answer('d3', 'and Oslo?', oslo, 30)
-  act(() => handlers.onSpeechUnheard?.('d3', oslo))
+  act(() => handlers.onSpeechUnheard?.(idOf(session.speak, oslo), 'd3', oslo))
   act(() => handlers.onTranscript?.({ endMs: 41, speaker: 'user', startMs: 40, text: 'how is it going?' }))
   act(() => handlers.onSpeakingChange?.(true))
   act(() => handlers.onTranscript?.({ endMs: 43, speaker: 'assistant', startMs: 42, text: 'Almost there.' }))
@@ -245,27 +255,90 @@ it('a retry waiting for quiet is dropped once the original reading starts late, 
   state.reply = voiceReply(true, ['a-50', 'Bern is 9 degrees. It'])
   await wait(400)
   act(() => {
-    handlers.onSpeechUnheard?.('d4', 'Bern is 9 degrees.')
+    handlers.onSpeechUnheard?.(idOf(session.speak, 'Bern is 9 degrees.'), 'd4', 'Bern is 9 degrees.')
     handlers.onTranscript?.({ endMs: 53, speaker: 'assistant', startMs: 52, text: 'Bern is' })
   })
   await wait(2_000)
   expect(said('d4')).toEqual([['d4', 'Bern is 9 degrees.']])
+
+  // A whitespace-only transcript fragment is no reading (the transport drops it too): settled or
+  // still streaming, the timed-out hand-off still gets its retry.
+  const kyiv = 'Kyiv is 5 degrees.'
+  await answer('d5', 'and Kyiv?', kyiv, 60)
+  act(() => {
+    handlers.onSpeechUnheard?.(idOf(session.speak, kyiv), 'd5', kyiv)
+    handlers.onTranscript?.({ endMs: 63, speaker: 'assistant', startMs: 62, text: ' ' })
+  })
+  await wait(2_000)
+  expect(said('d5')).toEqual([['d5', kyiv], ['d5', kyiv]])
+
+  act(() => {
+    void handlers.onDelegation('d6', [{ endMs: 71, speaker: 'user', startMs: 70, text: 'and Riga?' }])
+  })
+  hook.rerender({ busy: true })
+  await wait(3_000)
+  state.reply = voiceReply(true, ['a-70', 'Riga is 4 degrees. It'])
+  await wait(400)
+  act(() => {
+    handlers.onSpeechUnheard?.(idOf(session.speak, 'Riga is 4 degrees.'), 'd6', 'Riga is 4 degrees.')
+    handlers.onTranscript?.({ endMs: 73, speaker: 'assistant', startMs: 72, text: ' ' })
+  })
+  await wait(2_000)
+  expect(said('d6')).toEqual([['d6', 'Riga is 4 degrees.'], ['d6', 'Riga is 4 degrees.']])
 })
 
-it('a new request that reuses the delegation id gets its own retry', async () => {
-  const { answer, handlers, said, wait } = await mountCall()
+it('every hand-off gets its own retry, and the next request hears of every sentence not heard', async () => {
+  const { answer, handlers, hook, onSubmit, said, session, state, wait } = await mountCall()
   const lisbon = 'Lisbon is 14 degrees and clear.'
   const rome = 'Rome is 20 degrees.'
 
   await answer('d1', 'weather in Lisbon', lisbon, 0)
-  act(() => handlers.onSpeechUnheard?.('d1', lisbon))
+  act(() => handlers.onSpeechUnheard?.(idOf(session.speak, lisbon), 'd1', lisbon))
   await wait(1_000)
   // GPT-Live's aside fallback hands a new request over under the same id.
   await answer('d1', 'and Rome?', rome, 10)
-  act(() => handlers.onSpeechUnheard?.('d1', rome))
+  act(() => handlers.onSpeechUnheard?.(idOf(session.speak, rome), 'd1', rome))
   await wait(1_000)
 
   expect(said('d1')).toEqual([['d1', lisbon], ['d1', lisbon], ['d1', rome], ['d1', rome]])
+
+  // Two readings of one streaming reply time out, one after the other: each gets its retry.
+  act(() => {
+    void handlers.onDelegation('d2', [{ endMs: 21, speaker: 'user', startMs: 20, text: 'and the tasks?' }])
+  })
+  hook.rerender({ busy: true })
+  await wait(3_000)
+  state.reply = voiceReply(true, ['a-20', 'First sentence. Second'])
+  await wait(400)
+  act(() => handlers.onSpeechUnheard?.(idOf(session.speak, 'First sentence.'), 'd2', 'First sentence.'))
+  await wait(400)
+  act(() => handlers.onSpeechHeard?.(idOf(session.speak, 'First sentence.')))
+  state.reply = voiceReply(true, ['a-20', 'First sentence. Second sentence. Third'])
+  await wait(400)
+  act(() => handlers.onSpeechUnheard?.(idOf(session.speak, 'Second sentence.'), 'd2', 'Second sentence.'))
+  await wait(400)
+  expect(said('d2')).toEqual([
+    ['d2', 'First sentence.'],
+    ['d2', 'First sentence.'],
+    ['d2', 'Second sentence.'],
+    ['d2', 'Second sentence.']
+  ])
+
+  // The user asks something new before the rest was heard: the new request is told every sentence
+  // not heard yet, the one still waiting for its reading included, and the old reading is not replayed.
+  state.reply = voiceReply(true, ['a-20', 'First sentence. Second sentence. Third sentence. Fourth'])
+  await wait(400)
+  state.reply = voiceReply(false, ['a-20', 'First sentence. Second sentence. Third sentence. Fourth sentence. Last'])
+  hook.rerender({ busy: false })
+  act(() => {
+    void handlers.onDelegation('d3', [{ endMs: 31, speaker: 'user', startMs: 30, text: 'Also tell me if any are urgent.' }])
+  })
+  await wait(400)
+
+  const context = String(onSubmit.mock.calls.at(-1)?.[1])
+  expect(context).toContain('Not heard yet')
+  expect(context).toContain('"Second sentence. Third sentence. Fourth sentence. Last"')
+  expect(said('d2')).toHaveLength(5)
 })
 
 it('a finished answer of several paragraphs ending without punctuation is handed over once, whole', async () => {

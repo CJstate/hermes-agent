@@ -199,11 +199,11 @@ async function mountCall() {
     await wait(2_000)
   }
 
-  return { answer, handlers, said, wait }
+  return { answer, handlers, hook, said, state, wait }
 }
 
 it('a retry waiting for quiet is dropped once the original reading starts late, by audio or by transcript alone', async () => {
-  const { answer, handlers, said, wait } = await mountCall()
+  const { answer, handlers, hook, said, state, wait } = await mountCall()
   const lisbon = 'Lisbon is 14 degrees and clear.'
 
   await answer('d1', 'weather in Lisbon', lisbon, 0)
@@ -234,6 +234,22 @@ it('a retry waiting for quiet is dropped once the original reading starts late, 
   act(() => handlers.onSpeakingChange?.(false))
   await wait(4_000)
   expect(said('d3')).toEqual([['d3', oslo], ['d3', oslo]])
+
+  // Still streaming: the reading timed out, then starts late before the retry goes out (nothing
+  // else of the reply was queued behind it), so its sentence is not handed over a second time.
+  act(() => {
+    void handlers.onDelegation('d4', [{ endMs: 51, speaker: 'user', startMs: 50, text: 'and Bern?' }])
+  })
+  hook.rerender({ busy: true })
+  await wait(3_000)
+  state.reply = voiceReply(true, ['a-50', 'Bern is 9 degrees. It'])
+  await wait(400)
+  act(() => {
+    handlers.onSpeechUnheard?.('d4', 'Bern is 9 degrees.')
+    handlers.onTranscript?.({ endMs: 53, speaker: 'assistant', startMs: 52, text: 'Bern is' })
+  })
+  await wait(2_000)
+  expect(said('d4')).toEqual([['d4', 'Bern is 9 degrees.']])
 })
 
 it('a new request that reuses the delegation id gets its own retry', async () => {

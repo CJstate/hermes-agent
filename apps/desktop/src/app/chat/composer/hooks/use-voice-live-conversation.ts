@@ -244,6 +244,9 @@ export function useVoiceLiveConversation({
   // The request generation (`delegationGenRef`) already offered once more: GPT-Live's aside
   // fallback reuses a delegation id for a new request, which gets its own retry.
   const reofferedGenRef = useRef<null | number>(null)
+  // Un-marked for a retry while nothing else of the reply was still queued: voice output before the
+  // retry goes out can only be that reading starting late, so they count as said again.
+  const unmarkedRef = useRef<string[]>([])
   // The user spoke since the last hand-off: what the voice says next answers them, not that reading.
   const userSpokeSinceHandOffRef = useRef(false)
   const reofferTimerRef = useRef<null | number>(null)
@@ -361,6 +364,7 @@ export function useVoiceLiveConversation({
    *  said from here, including what the transport still holds for the voice to read. */
   const cancelReoffer = useCallback(() => {
     handedRef.current = []
+    unmarkedRef.current = []
     settledSpokenRef.current = null
 
     if (reofferTimerRef.current !== null) {
@@ -576,7 +580,14 @@ export function useVoiceLiveConversation({
      *  waits: the original reading started late, so the retry is dropped. Output after the user
      *  spoke answers them (a status question): the retry waits for quiet instead. */
     const voiceOutput = () => {
-      if (!userSpokeSinceHandOffRef.current && reofferTimerRef.current !== null) {
+      if (userSpokeSinceHandOffRef.current) {
+        return
+      }
+
+      ledger.mark(unmarkedRef.current)
+      unmarkedRef.current = []
+
+      if (reofferTimerRef.current !== null) {
         cancelReoffer()
       }
     }
@@ -874,6 +885,8 @@ export function useVoiceLiveConversation({
             reofferedGenRef.current = delegationGenRef.current
             ledger.unmark(unheard.flatMap(handed => handed.sentences))
             handedRef.current = handedRef.current.filter(handed => !unheard.includes(handed))
+            // A hand-off still queued behind it makes later output ambiguous: then it is retried.
+            unmarkedRef.current = handedRef.current.length ? [] : unheard.flatMap(handed => handed.sentences)
             resultFlowingRef.current = false
           }
 
@@ -1048,6 +1061,7 @@ export function useVoiceLiveConversation({
         session.speak(delegationId, unsaid.join(' '))
         ledger.mark(unsaid)
         handedRef.current.push({ content: unsaid.join(' '), sentences: unsaid })
+        unmarkedRef.current = []
         userSpokeSinceHandOffRef.current = false
         resultFlowingRef.current = true
         corrections.resultHandedOff()

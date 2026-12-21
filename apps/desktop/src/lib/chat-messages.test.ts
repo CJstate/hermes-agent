@@ -1651,6 +1651,9 @@ describe('collectUnspokenTurnSpeech', () => {
     expect(collectUnspokenTurnSpeech(folded, null, undefined, { answerOnly: true })?.text).toBe(
       'Working on step 1.\n\nWorking on step 2.'
     )
+    // A bubble the user stopped (Desktop Stop) is no finished answer: the selector says so.
+    const stopped = [user('u1', 'list'), assistant('a1', 'Task one is open. Task two', { interrupted: true, pending: false })]
+    expect(collectUnspokenTurnSpeech(stopped, null, undefined, { answerOnly: true })?.stopped).toBe(true)
     // Reasoning streamed inside one sentence does not split it (its stored row is one text part).
     const thought = {
       id: 'a1',

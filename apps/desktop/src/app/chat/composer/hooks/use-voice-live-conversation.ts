@@ -1042,6 +1042,15 @@ export function useVoiceLiveConversation({
       return true
     }
 
+    /** The user stopped the turn from the chat (Desktop Stop): nothing more of its answer is said
+     *  and nothing is retried. The ledger, hand-off records, retry timer and queued speech go. */
+    const stoppedFromChat = () => {
+      forgetUnsaid()
+      latest.current.consumePendingResponse()
+      setDelegation(null)
+      refreshStatus()
+    }
+
     const tick = () => {
       if (sessionRef.current !== session || delegationRef.current !== delegationId) {
         return
@@ -1056,7 +1065,15 @@ export function useVoiceLiveConversation({
       // the turn, and busy reads false for a beat in both while Hermes is still working.
       const idleSettled = idleSinceRef.current !== null && now - idleSinceRef.current >= idleHoldMsRef.current
 
-      const response = corrections.speakable(latest.current.pendingResponse(), {
+      const pending = latest.current.pendingResponse()
+
+      if (pending?.stopped) {
+        stoppedFromChat()
+
+        return
+      }
+
+      const response = corrections.speakable(pending, {
         settled: idleSettled,
         steps: latest.current.turnProgress?.()?.stepsDone
       })
@@ -1102,6 +1119,7 @@ export function useVoiceLiveConversation({
     busy,
     corrections,
     finishedNote,
+    forgetUnsaid,
     handOffs,
     ledger,
     refreshStatus,

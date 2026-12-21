@@ -401,6 +401,8 @@ export interface UnspokenTurnSpeech {
   id: string
   /** Whether the newest assistant bubble is still streaming. */
   pending: boolean
+  /** Whether the newest assistant bubble was stopped by the user (Stop, not a steer's seal). */
+  stopped?: boolean
   /** All unspoken assistant text in message order, bubbles joined on a blank line. */
   text: string
   /** The same text per bubble, in order. */
@@ -422,6 +424,7 @@ const emptySpeech = () => ({
   answers: [] as UnspokenBubble[],
   bubbles: [] as UnspokenBubble[],
   pending: false,
+  stopped: false,
   toolsOpen: false
 })
 
@@ -433,6 +436,25 @@ function answerBubbles(speech: ReturnType<typeof emptySpeech>, turnRunning: bool
   }
 
   return speech.answers.length ? speech.answers : speech.bubbles
+}
+
+/** Add an assistant bubble to the turn's speech (its text, its answer part, the turn's state). */
+function addSpokenBubble(
+  speech: ReturnType<typeof emptySpeech>,
+  message: ChatMessage,
+  correction: number,
+  answerOnly: boolean
+): void {
+  speech.pending = Boolean(message.pending)
+  speech.stopped = Boolean(message.interrupted && !message.continued)
+  const { answer, afterTool, text, toolsOpen } = spokenBubbleText(message, answerOnly)
+  const bubble = { correction, id: message.id, ...(message.timestamp !== undefined && { startedAt: message.timestamp }) }
+
+  // A tool call: what the turn wrote before it was working notes, not its answer.
+  speech.answers = afterTool ? [] : speech.answers
+  speech.toolsOpen = afterTool ? toolsOpen : speech.toolsOpen
+  speech.bubbles.push(...(text ? [{ ...bubble, text }] : []))
+  speech.answers.push(...(answer ? [{ ...bubble, text: answer }] : []))
 }
 
 /** A bubble's speakable text, and the part of it after its last tool call (`afterTool`) when it has
@@ -513,19 +535,7 @@ export function collectUnspokenTurnSpeech(
       continue
     }
 
-    speech.pending = Boolean(message.pending)
-    const { answer, afterTool, text, toolsOpen } = spokenBubbleText(message, answerOnly)
-    const bubble = {
-      correction: corrections,
-      id: message.id,
-      ...(message.timestamp !== undefined && { startedAt: message.timestamp })
-    }
-
-    // A tool call: what the turn wrote before it was working notes, not its answer.
-    speech.answers = afterTool ? [] : speech.answers
-    speech.toolsOpen = afterTool ? toolsOpen : speech.toolsOpen
-    speech.bubbles.push(...(text ? [{ ...bubble, text }] : []))
-    speech.answers.push(...(answer ? [{ ...bubble, text: answer }] : []))
+    addSpokenBubble(speech, message, corrections, answerOnly)
   }
 
   const heard = !speech.bubbles.length && superseded && !turnRunning ? superseded : speech
@@ -538,7 +548,7 @@ export function collectUnspokenTurnSpeech(
 
   const text = bubbles.map(bubble => bubble.text).join('\n\n')
 
-  return { bubbles, corrections, id: first.id, pending: heard.pending, text }
+  return { bubbles, corrections, id: first.id, pending: heard.pending, ...(heard.stopped && { stopped: true }), text }
 }
 
 export const normalizeWs = (value: string) => value.replace(/\s+/g, ' ').trim()

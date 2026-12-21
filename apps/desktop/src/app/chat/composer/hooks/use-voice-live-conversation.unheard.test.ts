@@ -50,6 +50,7 @@ interface VoiceReply {
   corrections: number
   id: string
   pending: boolean
+  stopped?: boolean
   text: string
 }
 
@@ -339,6 +340,24 @@ it('every hand-off gets its own retry, and the next request hears of every sente
   expect(context).toContain('Not heard yet')
   expect(context).toContain('"Second sentence. Third sentence. Fourth sentence. Last"')
   expect(said('d2')).toHaveLength(5)
+
+  // The user presses Stop mid-answer: nothing more of it is said, and its unheard reading is not
+  // retried (the chat's stopped bubble is not a finished answer).
+  await wait(5_000)
+  act(() => {
+    void handlers.onDelegation('d4', [{ endMs: 41, speaker: 'user', startMs: 40, text: 'list my tasks' }])
+  })
+  hook.rerender({ busy: true })
+  await wait(3_000)
+  state.reply = voiceReply(true, ['a-40', 'Task one is open. Task two'])
+  await wait(400)
+  expect(said('d4')).toEqual([['d4', 'Task one is open.']])
+  state.reply = { ...voiceReply(false, ['a-40', 'Task one is open. Task two is done. Task']), stopped: true }
+  hook.rerender({ busy: false })
+  await wait(400)
+  act(() => handlers.onSpeechUnheard?.(idOf(session.speak, 'Task one is open.'), 'd4', 'Task one is open.'))
+  await wait(4_000)
+  expect(said('d4')).toEqual([['d4', 'Task one is open.']])
 })
 
 it('a finished answer of several paragraphs ending without punctuation is handed over once, whole', async () => {

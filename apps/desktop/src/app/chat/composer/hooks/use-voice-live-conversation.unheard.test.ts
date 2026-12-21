@@ -359,6 +359,23 @@ it('every hand-off gets its own retry, and the next request hears of every sente
   await wait(4_000)
   expect(said('d4')).toEqual([['d4', 'Task one is open.']])
 
+  // A follow-up spoken during the Stop pause is not told the cancelled answer was "not heard".
+  act(() => {
+    void handlers.onDelegation('d4b', [{ endMs: 46, speaker: 'user', startMs: 45, text: 'list my chores' }])
+  })
+  hook.rerender({ busy: true })
+  await wait(3_000)
+  state.reply = voiceReply(true, ['a-45', 'Chore one is due. Chore two'])
+  await wait(400)
+  state.reply = { ...voiceReply(false, ['a-45', 'Chore one is due. Chore two is late.']), stopped: true }
+  hook.rerender({ busy: false })
+  await wait(400)
+  act(() => {
+    void handlers.onDelegation('d4c', [{ endMs: 48, speaker: 'user', startMs: 47, text: 'and my bills?' }])
+  })
+  await wait(400)
+  expect(String(onSubmit.mock.calls.at(-1)?.[1])).not.toContain('Not heard yet')
+
   // A Stop that fails: the chat marks the reply stopped, then restores the running turn. Delivery
   // pauses meanwhile and resumes from what was not said, without repeating what was.
   act(() => {

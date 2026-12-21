@@ -345,9 +345,11 @@ export function useVoiceLiveConversation({
       return []
     }
 
-    const response = corrections.speakable(latest.current.pendingResponse())
+    const pending = latest.current.pendingResponse()
+    const response = corrections.speakable(pending)
 
-    if (!response || response.pending || busyRef.current) {
+    // A stopped reply (Desktop Stop, delivery paused) was cancelled: it is no unheard answer.
+    if (!response || response.pending || pending?.stopped || busyRef.current) {
       return []
     }
 

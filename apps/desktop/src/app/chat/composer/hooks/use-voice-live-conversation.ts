@@ -504,10 +504,12 @@ export function useVoiceLiveConversation({
     /** Words the voice did not hand off (GPT-Live keeps a correction to the task in its own
      *  transcript): never ones that answered the card, and they concern the task only while it is
      *  open, or when they broke into its result. */
-    const asideForTask = async (utterance: number, request: string) => {
+    const asideForTask = async (utterance: number, request = '') => {
       const answeredCard = askedCard.claim(utterance, request)
+      const answered = answeredCard && (await answeredCard)
 
-      return !(answeredCard && (await answeredCard)) && corrections.concernsTask(request, asideView)
+      // Judged after a call that is no longer current was replaced: not this call's to deliver.
+      return !answered && sessionRef.current === session && corrections.concernsTask(request, asideView)
     }
 
     /** A status question about this call's task ("how far along are you?") is the voice's to answer
@@ -666,7 +668,7 @@ export function useVoiceLiveConversation({
           options?.action === 'aside'
             ? // Judged whole: "Use Rome. How's it going?" is a change even though "Use Rome." alone is
               // too short to read as one; Hermes still gets only the change (heardPrompt).
-              !(await asideForTask(utterance, options.request ?? ''))
+              !(await asideForTask(utterance, options.request))
             : notForHermes(heardPrompt, options?.action)
 
         if (ignored) {
@@ -701,7 +703,15 @@ export function useVoiceLiveConversation({
         // "The second one." / "Yes, go ahead." answers the card the turn is blocked on, not a new task.
         const answering = askedCard.claim(utterance, heard.prompt || heardPrompt)
 
-        if (answering && (await answering)) {
+        const answered = answering && (await answering)
+
+        // The card's answer may settle after this call ended: a newer call's refs and callbacks are
+        // not this call's, so its words never become that call's request.
+        if (sessionRef.current !== session) {
+          return
+        }
+
+        if (answered) {
           delegatedThroughRef.current = heard.through
 
           return

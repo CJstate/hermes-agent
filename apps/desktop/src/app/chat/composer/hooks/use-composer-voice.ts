@@ -4,7 +4,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 
 import { useSessionView } from '@/app/chat/session-view'
 import { useI18n } from '@/i18n'
-import { chatMessageText, collectUnspokenTurnSpeech, lastTextPartText } from '@/lib/chat-messages'
+import { type ChatMessage, chatMessageText, collectUnspokenTurnSpeech, lastTextPartText } from '@/lib/chat-messages'
 import { triggerHaptic } from '@/lib/haptics'
 import {
   adoptSpokenReplySession,
@@ -56,6 +56,7 @@ import { onComposerDictationRequest, onComposerVoiceToggleRequest } from '../foc
 import { useComposerScope, useComposerSurfaceId } from '../scope'
 import type { ChatBarProps } from '../types'
 
+import { throughTurn, userTurnCount } from './live-voice-turns'
 import { useAutoSpeakReplies } from './use-auto-speak-replies'
 import { useVoiceConversation } from './use-voice-conversation'
 import { useVoiceLiveConversation } from './use-voice-live-conversation'
@@ -253,23 +254,26 @@ export function useComposerVoice({
    * turn could not take any more (it was already finishing) runs as its own
    * follow-up turn; the backend flags that row (`voiceAside`): it continues the turn.
    */
-  const pendingTurnResponse = () => {
-    const messages = $messages.get()
+  // A voice aside or steer row joins the running turn; any other user row starts a turn.
+  const continuesTurn = (message: ChatMessage) => message.voiceAside === true
 
-    return collectUnspokenTurnSpeech(
-      messages,
-      resolveSpokenReply(sessionId, messages)?.id ?? null,
-      message => message.voiceAside === true,
-      { turnRunning: busyRef.current }
-    )
+  /** `turn`: only that turn's reply (a live request queued behind it has its own turn). */
+  const pendingTurnResponse = (turn?: number) => {
+    const all = $messages.get()
+    const messages = turn === undefined ? all : throughTurn(all, turn, continuesTurn)
+
+    return collectUnspokenTurnSpeech(messages, resolveSpokenReply(sessionId, all)?.id ?? null, continuesTurn, {
+      turnRunning: busyRef.current
+    })
   }
 
-  const consumePendingResponse = () => {
-    const messages = $messages.get()
+  const consumePendingResponse = (turn?: number) => {
+    const all = $messages.get()
+    const messages = turn === undefined ? all : throughTurn(all, turn, continuesTurn)
     const last = messages.findLast(m => m.role === 'assistant' && !m.hidden)
 
     if (last) {
-      markAssistantIdSpoken(sessionId, messages, last.id)
+      markAssistantIdSpoken(sessionId, all, last.id)
     }
   }
 
@@ -557,7 +561,8 @@ export function useComposerVoice({
     beginSpokenLine,
     onSubmit: submitLiveDelegation,
     pendingResponse: pendingTurnResponse,
-    seedHistory: seedLiveHistory
+    seedHistory: seedLiveHistory,
+    turnCount: () => userTurnCount($messages.get(), continuesTurn)
   })
 
   // Chained Voice Chat's waveform is the shared mic's level; its live words are the turn's live STT.

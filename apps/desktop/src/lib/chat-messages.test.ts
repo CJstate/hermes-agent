@@ -1622,6 +1622,33 @@ describe('collectUnspokenTurnSpeech', () => {
     const toolLast = toChatMessages([ask, { content: note, role: 'assistant', timestamp: 2, tool_calls: [tool] }])
     expect(collectUnspokenTurnSpeech(toolLast, null, undefined, { answerOnly: true, turnRunning: true })).toBeNull()
     expect(collectUnspokenTurnSpeech(toolLast, null, undefined, { answerOnly: true })?.text).toBe(note)
+
+    // Streaming once it is likely the answer: every tool has returned and two sentences are sealed,
+    // cut at the last sealed one (the reply holds that newest sentence back as well).
+    const toolPart = { args: {}, toolCallId: 'tc', toolName: 'todo', type: 'tool-call' } as const
+    const running = (result: unknown, answerText: string): ChatMessage[] => [
+      user('u1', ask.content),
+      assistant('a1', note, { interim: true }),
+      { id: 'a2', parts: [{ ...toolPart, result }, { text: answerText, type: 'text' }], role: 'assistant' } as ChatMessage
+    ]
+    const streaming = { answerOnly: true, turnRunning: true }
+    expect(collectUnspokenTurnSpeech(running('ok', `${answer} More`), null, undefined, streaming)?.text).toBe(answer)
+    expect(collectUnspokenTurnSpeech(running('ok', 'You have seven open tasks. Two'), null, undefined, streaming)).toBeNull()
+    expect(collectUnspokenTurnSpeech(running(undefined, `${answer} More`), null, undefined, streaming)).toBeNull()
+    const noTool = [user('u1', 'hi'), assistant('a1', 'Hello there. I am well. And')]
+    expect(collectUnspokenTurnSpeech(noTool, null, undefined, streaming)?.text).toBe('Hello there. I am well.')
+
+    // Re-read from stored rows, two working notes fold into one bubble: still two sentences apart.
+    const folded = toChatMessages([
+      ask,
+      { content: 'Working on step 1.', role: 'assistant', timestamp: 2, tool_calls: [tool] },
+      { content: 'ok', role: 'tool', timestamp: 3, tool_call_id: 'tc' },
+      { content: 'Working on step 2.', role: 'assistant', timestamp: 4, tool_calls: [{ ...tool, id: 'tc2' }] },
+      { content: 'ok', role: 'tool', timestamp: 5, tool_call_id: 'tc2' }
+    ])
+    expect(collectUnspokenTurnSpeech(folded, null, undefined, { answerOnly: true })?.text).toBe(
+      'Working on step 1.\n\nWorking on step 2.'
+    )
   })
 
   // display_metadata.voice_aside is not in the typed TimelineDisplayMetadata union: hydration reads it

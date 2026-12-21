@@ -1,6 +1,7 @@
 import { mediaDisplayLabel, mediaMarkdownHref } from '@/lib/media'
 import { stripRuntimeStatusLines } from '@/lib/speech-text'
 
+import { runningAnswer, speechPartsText, toolOpen } from './live-answer'
 import { textFromUnknown } from './text-coerce'
 import type { ChatMessage, ChatMessagePart } from './types'
 
@@ -417,26 +418,37 @@ export interface UnspokenBubble {
   correction: number
 }
 
-const emptySpeech = () => ({ answers: [] as UnspokenBubble[], bubbles: [] as UnspokenBubble[], pending: false })
+const emptySpeech = () => ({
+  answers: [] as UnspokenBubble[],
+  bubbles: [] as UnspokenBubble[],
+  pending: false,
+  toolsOpen: false
+})
 
 /** The answer: the text after the turn's last tool call; all of it when a finished turn wrote none.
- *  Nothing while the turn runs: text streams in before the tool call it introduces is known. */
+ *  While the turn runs, only what is likely the answer by now (live-answer.ts). */
 function answerBubbles(speech: ReturnType<typeof emptySpeech>, turnRunning: boolean): UnspokenBubble[] {
   if (turnRunning) {
-    return []
+    return runningAnswer(speech.answers, speech.toolsOpen)
   }
 
   return speech.answers.length ? speech.answers : speech.bubbles
 }
 
 /** A bubble's speakable text, and the part of it after its last tool call (`afterTool`) when it has
- *  one. An interrupted turn's "Operation interrupted: …" line is runtime state: never spoken. */
-function spokenBubbleText(message: ChatMessage): { afterTool: boolean; answer: string; text: string } {
-  const speakable = (parts: ChatMessagePart[]) => stripRuntimeStatusLines(partsText(parts)).trim()
+ *  one. An interrupted turn's "Operation interrupted: …" line is runtime state: never spoken. A live
+ *  voice (`answerOnly`) reads stored rows apart (`speechPartsText`). */
+function spokenBubbleText(
+  message: ChatMessage,
+  answerOnly: boolean
+): { afterTool: boolean; answer: string; text: string; toolsOpen: boolean } {
+  const join = answerOnly ? speechPartsText : partsText
+  const speakable = (parts: ChatMessagePart[]) => stripRuntimeStatusLines(join(parts)).trim()
   const toolAt = message.parts.findLastIndex(part => part.type === 'tool-call')
   const text = speakable(message.parts)
+  const answer = toolAt < 0 ? text : speakable(message.parts.slice(toolAt + 1))
 
-  return { afterTool: toolAt >= 0, answer: toolAt < 0 ? text : speakable(message.parts.slice(toolAt + 1)), text }
+  return { afterTool: toolAt >= 0, answer, text, toolsOpen: toolOpen(message.parts) }
 }
 
 /**
@@ -502,7 +514,7 @@ export function collectUnspokenTurnSpeech(
     }
 
     speech.pending = Boolean(message.pending)
-    const { answer, afterTool, text } = spokenBubbleText(message)
+    const { answer, afterTool, text, toolsOpen } = spokenBubbleText(message, answerOnly)
     const bubble = {
       correction: corrections,
       id: message.id,
@@ -511,6 +523,7 @@ export function collectUnspokenTurnSpeech(
 
     // A tool call: what the turn wrote before it was working notes, not its answer.
     speech.answers = afterTool ? [] : speech.answers
+    speech.toolsOpen = afterTool ? toolsOpen : speech.toolsOpen
     speech.bubbles.push(...(text ? [{ ...bubble, text }] : []))
     speech.answers.push(...(answer ? [{ ...bubble, text: answer }] : []))
   }

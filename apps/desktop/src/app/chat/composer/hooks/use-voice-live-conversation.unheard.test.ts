@@ -112,4 +112,27 @@ it('a finished answer the voice never started reading is offered once more, and 
     ['d1', 'Lisbon is 14 degrees and clear.'],
     ['d1', 'Lisbon is 14 degrees and clear.']
   ])
+
+  // A newer request whose reply is still streaming: the voice read its first hand-off, the next one
+  // went unheard. Only that one is offered again, though it repeats a sentence the voice already said.
+  act(() => {
+    void handlers.onDelegation('d2', [{ endMs: 3, speaker: 'user', startMs: 2, text: 'is the museum open?' }])
+  })
+  hook.rerender({ busy: true })
+  await wait(3_000)
+  reply = voiceReply(true, ['a2', 'Yes. It is'])
+  await wait(400)
+  act(() => handlers.onSpeakingChange?.(true))
+  await wait(400)
+  act(() => handlers.onSpeakingChange?.(false))
+  reply = voiceReply(true, ['a2', 'Yes. It is open. Yes. Doors at nine. More'])
+  await wait(400)
+  act(() => handlers.onSpeechUnheard?.('d2', 'It is open. Yes. Doors at nine.'))
+  await wait(2_000)
+
+  expect(session.speak.mock.calls.filter(([id]) => id === 'd2')).toEqual([
+    ['d2', 'Yes.'],
+    ['d2', 'It is open. Yes. Doors at nine.'],
+    ['d2', 'It is open. Yes. Doors at nine.']
+  ])
 })

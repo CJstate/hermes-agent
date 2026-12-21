@@ -419,9 +419,14 @@ export interface UnspokenBubble {
 
 const emptySpeech = () => ({ answers: [] as UnspokenBubble[], bubbles: [] as UnspokenBubble[], pending: false })
 
-/** The answer: the text after the turn's last tool call; all of it when a finished turn wrote none. */
+/** The answer: the text after the turn's last tool call; all of it when a finished turn wrote none.
+ *  Nothing while the turn runs: text streams in before the tool call it introduces is known. */
 function answerBubbles(speech: ReturnType<typeof emptySpeech>, turnRunning: boolean): UnspokenBubble[] {
-  return speech.answers.length || turnRunning ? speech.answers : speech.bubbles
+  if (turnRunning) {
+    return []
+  }
+
+  return speech.answers.length ? speech.answers : speech.bubbles
 }
 
 /** A bubble's speakable text, and the part of it after its last tool call (`afterTool`) when it has
@@ -459,8 +464,9 @@ function spokenBubbleText(message: ChatMessage): { afterTool: boolean; answer: s
  * text and when it ends with none (`turnRunning` false) the earlier answer is.
  *
  * `answerOnly` (a live voice, which is handed the answer to say): only the text after the turn's
- * last tool call — the working notes written before a tool ran are not the answer. A turn that
- * ended with no text after its last tool call is spoken whole, so it is never left unanswered.
+ * last tool call — the working notes written before a tool ran are not the answer — and only once
+ * the turn has ended, since a note streams in before its tool call does. A turn that ended with no
+ * text after its last tool call is spoken whole, so it is never left unanswered.
  */
 export function collectUnspokenTurnSpeech(
   messages: ChatMessage[],

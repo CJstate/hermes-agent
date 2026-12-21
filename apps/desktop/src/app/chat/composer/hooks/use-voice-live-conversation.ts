@@ -804,6 +804,12 @@ export function useVoiceLiveConversation({
       }),
       onSpeakingChange: whileCurrent(speaking => {
         floor.mouthSpeakingChange(speaking, Date.now())
+
+        // The voice is reading: what it was handed so far is heard, never offered again.
+        if (speaking) {
+          handedRef.current = []
+        }
+
         speakingRef.current = speaking
 
         corrections.voiceSpeaking(speaking, Date.now())

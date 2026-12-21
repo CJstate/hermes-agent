@@ -1615,6 +1615,9 @@ describe('collectUnspokenTurnSpeech', () => {
       expect(collectUnspokenTurnSpeech(turn, null)?.text).toContain(note)
     }
 
+    // While the turn runs nothing is the answer yet: the note streams in before its tool call does.
+    const streamingNote = toChatMessages([ask, { content: note, role: 'assistant', timestamp: 2 }])
+    expect(collectUnspokenTurnSpeech(streamingNote, null, undefined, { answerOnly: true, turnRunning: true })).toBeNull()
     // A turn that ended right after its tool, with no words after it, still answers with what it said.
     const toolLast = toChatMessages([ask, { content: note, role: 'assistant', timestamp: 2, tool_calls: [tool] }])
     expect(collectUnspokenTurnSpeech(toolLast, null, undefined, { answerOnly: true, turnRunning: true })).toBeNull()

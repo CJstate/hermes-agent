@@ -19,6 +19,7 @@ import { replySentences, SpokenLedger, unheardAnswerContext } from '@/lib/voice-
 import { voiceFinishedNote, voiceProgressNote, type VoiceTurnProgress } from '@/lib/voice-progress'
 import { capSpokenReply, cutReplyClosing } from '@/lib/voice-reply-length'
 import { isVoiceStatusQuestion, isVoiceStopCommand, withoutStatusQuestions } from '@/lib/voice-stop-word'
+import type { BusyInputMode } from '@/store/busy-input-mode'
 import { notify, notifyError } from '@/store/notifications'
 import type { VoicePrompts } from '@/store/voice-prompts'
 import type { VoiceSpokenLineSink } from '@/store/voice-spoken-lines'
@@ -55,8 +56,11 @@ interface VoiceLiveConversationOptions {
   enabled: boolean
   /** Which live engine to mount (latched at conversation start). */
   mode?: LiveEngineMode
-  /** Redirect the Hermes turn already running (`session.redirect`); false when refused. */
-  onSteer?: (text: string) => Promise<boolean> | boolean
+  /** The chat's `display.busy_input_mode`: `steer`/`queue` keep a running turn alive for a new request. */
+  busyInputMode?: BusyInputMode | null
+  /** Redirect the Hermes turn already running (`session.redirect`, or `session.steer` for mode
+   *  `steer`); false when refused. */
+  onSteer?: (text: string, mode?: 'interrupt' | 'steer') => Promise<boolean> | boolean
   /** Hand the running turn what the user said that the voice did not hand off (`session.steer`, a
    *  hidden note: Hermes applies it if it changes the task); false when the turn could not take it. */
   onAside?: (text: string) => Promise<boolean> | boolean
@@ -134,6 +138,7 @@ export function liveEndedMessage(
  */
 export function useVoiceLiveConversation({
   busy,
+  busyInputMode = null,
   enabled,
   mode = 'gpt-live',
   onAuthFallback,
@@ -278,6 +283,7 @@ export function useVoiceLiveConversation({
     turnProgress,
     voicePrompts,
     beforeMicOpen,
+    busyInputMode,
     onAside,
     onFatalError,
     onAuthFallback,
@@ -297,6 +303,7 @@ export function useVoiceLiveConversation({
     turnProgress,
     voicePrompts,
     beforeMicOpen,
+    busyInputMode,
     onAside,
     onFatalError,
     onAuthFallback,
@@ -731,10 +738,22 @@ export function useVoiceLiveConversation({
 
         const request = requestKey(options?.request)
 
+        let steerTried = false
+
         const submit = () => {
-          // A newer request supersedes an in-flight turn: stop it so the answer
-          // the voice speaks is for what the user asked last.
-          if (busyRef.current) {
+          // A newer request supersedes an in-flight turn: stop it so the answer the voice speaks is
+          // for what the user asked last. busy_input_mode steer/queue keeps the turn (and its tool
+          // call) running: steer joins the voice's turn, else the busy submit queues it (#142410).
+          const busyMode = latest.current.busyInputMode
+          const steer = latest.current.onSteer
+
+          if (busyRef.current && busyMode === 'steer' && steer && delegationRef.current && !steerTried) {
+            steerTried = true
+
+            return redirectRunningTurn(text => steer(text, 'steer'), prompt, generation, submit)
+          }
+
+          if (busyRef.current && busyMode !== 'steer' && busyMode !== 'queue') {
             void latest.current.onInterrupt?.()
           }
 

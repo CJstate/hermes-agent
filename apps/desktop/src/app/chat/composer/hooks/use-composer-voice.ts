@@ -25,6 +25,7 @@ import {
 import { authFallbackNotice, engineShortName } from '@/lib/voice-live-copy'
 import { type VoiceToolActivity, type VoiceTurnProgress } from '@/lib/voice-progress'
 import { clearWakeIndicator, syncWakeIndicatorWithVoice } from '@/lib/wake-indicator'
+import type { BusyInputMode } from '@/store/busy-input-mode'
 import { $voiceConversationStartRequest, isFreshDraftScope, takeVoiceConversationStart } from '@/store/composer'
 import { resetBrowseState } from '@/store/composer-input-history'
 import { recordFeatureUse } from '@/store/desktop-metrics'
@@ -63,6 +64,8 @@ import { useVoiceSpokenLineBinding } from './use-voice-spoken-line-binding'
 
 interface UseComposerVoiceArgs {
   busy: boolean
+  /** The chat's `display.busy_input_mode` (null until loaded). */
+  busyInputMode?: BusyInputMode | null
   clearDraft: () => void
   disabled: boolean
   focusInput: () => void
@@ -100,6 +103,7 @@ interface UseComposerVoiceArgs {
 // health: allow FUNC_LINES -- #170929: voice ownership is part of this lifecycle; splitting the existing wake/TTS/session-switch wiring is separate work
 export function useComposerVoice({
   busy,
+  busyInputMode = null,
   clearDraft,
   disabled,
   focusInput,
@@ -530,6 +534,7 @@ export function useComposerVoice({
     voicePrompts,
     beforeMicOpen: () => wakePauseBarrierRef.current ?? undefined,
     busy,
+    busyInputMode,
     consumePendingResponse,
     enabled: voiceConversationActive && activeLiveMode !== null,
     mode: activeLiveMode ?? 'gpt-live',
@@ -546,7 +551,7 @@ export function useComposerVoice({
     onStopWord: () => setVoiceConversationActive(false),
     // A live voice's steer_hermes, marked spoken: its correction row continues the voice turn (and is
     // where the redirected answer starts: live-voice-corrections.ts).
-    onSteer: onSteer ? text => onSteer(text, 'interrupt', spokenAside('live')) : undefined,
+    onSteer: onSteer ? (text, steerMode = 'interrupt') => onSteer(text, steerMode, spokenAside('live')) : undefined,
     beginSpokenLine,
     onSubmit: submitLiveDelegation,
     pendingResponse: pendingTurnResponse,

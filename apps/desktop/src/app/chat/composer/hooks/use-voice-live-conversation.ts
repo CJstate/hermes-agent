@@ -113,6 +113,8 @@ interface QueuedDelegation {
   admission?: string
   /** A spoken cancel dropped it before its ack came back. */
   cancelled?: boolean
+  /** `prompt.cancel` bound to the chat it was submitted in (the call may be on another by then). */
+  cancel?: (admissionId: string) => Promise<unknown> | void
   id: string
   request: null | string
 }
@@ -466,17 +468,38 @@ export function useVoiceLiveConversation({
 
   /** "Cancel that" drops what waits as well: each waiting request's admission is retired on the
    *  owner (one not acked yet is retired when its ack comes back). */
+  /** Retire `admission` in the chat `entry` was submitted in. A failed cancel is reported with a
+   *  retry: the request is otherwise still queued on the owner and would run. */
+  const retireWaiting = useCallback(
+    (entry: QueuedDelegation, admission: string) => {
+      const cancel = entry.cancel
+
+      if (!cancel) {
+        return
+      }
+
+      void Promise.resolve()
+        .then(() => cancel(admission))
+        .catch(error =>
+          notifyError(error, t.composer.queueCancelFailed, {
+            action: { label: t.common.retry, onClick: () => retireWaiting(entry, admission) }
+          })
+        )
+    },
+    [t]
+  )
+
   const cancelWaiting = useCallback(() => {
     for (const entry of queuedRef.current) {
       entry.cancelled = true
 
       if (entry.admission) {
-        void Promise.resolve(latest.current.cancelAdmission?.(entry.admission)).catch(() => undefined)
+        retireWaiting(entry, entry.admission)
       }
     }
 
     queuedRef.current = []
-  }, [])
+  }, [retireWaiting])
 
   const end = useCallback(async () => {
     startEpochRef.current += 1
@@ -890,7 +913,7 @@ export function useVoiceLiveConversation({
           const waits = busyRef.current || delegationRef.current !== null || queuedRef.current.length > 0
 
           if (keepsTurn && waits && latest.current.turnStarts) {
-            const entry: QueuedDelegation = { id: delegationId, request }
+            const entry: QueuedDelegation = { cancel: latest.current.cancelAdmission, id: delegationId, request }
             const leave = () => {
               queuedRef.current = queuedRef.current.filter(queued => queued !== entry)
               refreshStatus()
@@ -904,7 +927,7 @@ export function useVoiceLiveConversation({
                 // Refused, or accepted with no admission to follow: no turn of its own to wait for.
                 if (admitted && admitted.admissionId && entry.cancelled) {
                   // Cancelled before its ack came back: retire it now.
-                  void Promise.resolve(latest.current.cancelAdmission?.(admitted.admissionId)).catch(() => undefined)
+                  retireWaiting(entry, admitted.admissionId)
                 } else if (admitted && admitted.admissionId) {
                   entry.admission = admitted.admissionId
                 } else {
@@ -1023,6 +1046,7 @@ export function useVoiceLiveConversation({
     askedCard,
     cancelWaiting,
     corrections,
+    retireWaiting,
     end,
     finishedNote,
     forgetUnsaid,

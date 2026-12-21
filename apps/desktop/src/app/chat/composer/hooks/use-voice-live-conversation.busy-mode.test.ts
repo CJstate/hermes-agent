@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { type ChatMessage, collectUnspokenTurnSpeech } from '@/lib/chat-messages'
 import type { VoiceLiveHandlers } from '@/lib/voice-live'
+import { $notifications, clearNotifications } from '@/store/notifications'
 
 import { inTurnWindow, type LiveAdmission, type TurnStart } from './live-voice-admissions'
 import { useVoiceLiveConversation } from './use-voice-live-conversation'
@@ -162,17 +163,22 @@ describe('Live voice: each queued request is its own owner admission', () => {
 
   /** A call in a fake chat: the owner's turn starts by admission (what `turnAdmissionId` and
    *  `turnAnchorId` record live), real reply windows and collection. */
-  async function admissionChat({ refuse = [] as string[] } = {}) {
+  async function admissionChat({ refuse = [] as string[], held = [] as string[] } = {}) {
     const continuesTurn = (message: ChatMessage) => message.voiceAside === true
     const chat = { messages: [] as ChatMessage[], spoken: null as null | string, starts: [] as TurnStart[] }
     const onInterrupt = vi.fn()
-    const cancelAdmission = vi.fn()
+    // The chat's `prompt.cancel`; a chat switch gives the hook another one.
+    const cancels = { current: vi.fn<(admissionId: string) => Promise<unknown> | void>() }
+    const cancelAdmission = cancels.current
+    // Acks held back (`held`) until `ack(name)`.
+    const acks = new Map<string, () => void>()
 
     // Each spoken request is admitted as `adm-<request's first word>`, or refused.
-    const onSubmit = vi.fn((text: string): LiveAdmission => {
+    const onSubmit = vi.fn((text: string): LiveAdmission | Promise<LiveAdmission> => {
       const name = text.split(' ')[0].toLowerCase()
+      const admitted: LiveAdmission = refuse.includes(name) ? false : { admissionId: `adm-${name}` }
 
-      return refuse.includes(name) ? false : { admissionId: `adm-${name}` }
+      return held.includes(name) ? new Promise(resolve => acks.set(name, () => resolve(admitted))) : admitted
     })
 
     const hook = renderHook(
@@ -180,7 +186,7 @@ describe('Live voice: each queued request is its own owner admission', () => {
         useVoiceLiveConversation({
           busy,
           busyInputMode: 'queue',
-          cancelAdmission,
+          cancelAdmission: cancels.current,
           consumePendingResponse: turn => {
             chat.spoken = inTurnWindow(chat.messages, turn).findLast(message => message.role === 'assistant')?.id ?? chat.spoken
           },
@@ -222,11 +228,18 @@ describe('Live voice: each queued request is its own owner admission', () => {
     const said = (id: string) => transport.speak.filter(([to]) => to === id).map(([, text]) => text).join(' ')
     const speaking = (on: boolean) => act(() => handlers.onSpeakingChange?.(on))
 
-    return { cancelAdmission, hook, idle, onInterrupt, onSubmit, push, said, say, speaking, start, wait }
+    const ack = (name: string) =>
+      act(async () => {
+        acks.get(name)?.()
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+
+    return { ack, cancelAdmission, cancels, hook, idle, onInterrupt, onSubmit, push, said, say, speaking, start, wait }
   }
 
   /** Voice A (`Run the slow build`) handed off and running. */
-  async function runningA(options?: { refuse?: string[] }) {
+  async function runningA(options?: { held?: string[]; refuse?: string[] }) {
     const chat = await admissionChat(options)
     await chat.say('del-1', 'Run the slow build')
     chat.start('adm-run', 'u-a', 'Run the slow build')
@@ -238,6 +251,7 @@ describe('Live voice: each queued request is its own owner admission', () => {
   beforeEach(() => {
     vi.useFakeTimers()
     transport.dropped = 0
+    clearNotifications()
   })
   afterEach(() => {
     vi.useRealTimers()
@@ -335,6 +349,44 @@ describe('Live voice: each queued request is its own owner admission', () => {
     await wait(5_000)
 
     expect(said('del-2')).toBe('')
+  })
+
+  // Cancelled before its ack came back, then the call moved to another chat: the late retirement
+  // still goes to the chat it was submitted in.
+  it('a late cancel retires the admission in its own chat', async () => {
+    const { ack, cancelAdmission, cancels, hook, say } = await runningA({ held: ['and'] })
+    await say('del-2', 'And also run the linter')
+    await say('del-3', 'Cancel that', 'cancel')
+    const elsewhere = vi.fn<(admissionId: string) => Promise<unknown> | void>()
+    cancels.current = elsewhere
+    hook.rerender({ busy: true })
+    await ack('and')
+
+    expect(cancelAdmission).toHaveBeenCalledExactlyOnceWith('adm-and')
+    expect(elsewhere).not.toHaveBeenCalled()
+  })
+
+  // A cancel the owner did not take is said, with a retry: the request would otherwise still run.
+  it('a failed cancel is reported with a retry', async () => {
+    const { cancelAdmission, say } = await runningA()
+    cancelAdmission.mockRejectedValueOnce(new Error('gateway unavailable'))
+    await say('del-2', 'And also run the linter')
+    await say('del-3', 'Cancel that', 'cancel')
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    const failed = $notifications.get().find(notification => notification.action?.label === 'Retry')
+    expect(failed).toBeDefined()
+    act(() => failed?.action?.onClick())
+    await act(async () => {
+      await Promise.resolve()
+    })
+
+    expect(cancelAdmission).toHaveBeenCalledTimes(2)
+    expect(cancelAdmission).toHaveBeenLastCalledWith('adm-and')
   })
 
   // Refused while a typed turn runs (no delegation holds the call): nothing waits, the call listens.

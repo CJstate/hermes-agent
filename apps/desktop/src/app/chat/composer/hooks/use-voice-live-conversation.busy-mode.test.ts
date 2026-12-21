@@ -617,14 +617,19 @@ describe('Live voice: each queued request is its own owner admission', () => {
     expect(chat.onInterrupt).not.toHaveBeenCalled()
   })
 
-  // A receipt read for an ended call answers after a new call reused the request id: the new
-  // request keeps the call, and its own answer is said.
-  it('a late receipt from an ended call never clears the new one', async () => {
-    const chat = await admissionChat()
+  // A late result of an ended call (its admission receipt, or its submit's refusal) answers after a
+  // new call reused the request id (`recovered_1`): the new request keeps the call, and its own
+  // answer is said.
+  it.each(['receipt', 'refusal'] as const)('a late %s from an ended call never clears the new one', async late => {
+    const chat = await admissionChat(late === 'refusal' ? { held: ['run'], refuse: ['run'] } : {})
     await chat.say('del-1', 'Run the slow build')
-    chat.receipts.set('adm-run', 'terminal')
-    chat.receiptGate.hold()
-    await chat.wait(3_000)
+
+    if (late === 'receipt') {
+      chat.receipts.set('adm-run', 'terminal')
+      chat.receiptGate.hold()
+      await chat.wait(3_000)
+    }
+
     await act(async () => {
       await chat.hook.result.current.end()
     })
@@ -637,6 +642,11 @@ describe('Live voice: each queued request is its own owner admission', () => {
       await Promise.resolve()
       await Promise.resolve()
     })
+
+    if (late === 'refusal') {
+      await chat.ack('run')
+    }
+
     chat.start('adm-rerun', 'u-r', 'Rerun the slow build')
     await chat.wait(500)
     chat.push('r-1', 'assistant', 'The rerun passed.')

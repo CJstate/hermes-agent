@@ -85,6 +85,19 @@ export class SpokenLedger {
     }
   }
 
+  /** Handed over but never voiced: these count as unsaid again. */
+  unmark(sentences: readonly string[]): void {
+    for (const sentence of sentences) {
+      const count = (this.counts.get(sentence) ?? 0) - 1
+
+      if (count > 0) {
+        this.counts.set(sentence, count)
+      } else {
+        this.counts.delete(sentence)
+      }
+    }
+  }
+
   clear(): void {
     this.counts.clear()
   }

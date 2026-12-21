@@ -1586,6 +1586,41 @@ describe('collectUnspokenTurnSpeech', () => {
     expect(speech?.pending).toBe(false)
   })
 
+  it('a live voice is handed only the answer after the last tool call, never the working notes before it', () => {
+    const ask = { content: 'how many open tasks do I have?', role: 'user' as const, timestamp: 1 }
+    const tool = { id: 'tc', function: { name: 'todo', arguments: '{}' } }
+    const note = 'I will filter the task list for open items first.'
+    const answer = 'You have seven open tasks. Two are due today.'
+    // The turn as the chat stores it: a working note with the tool call, its result, the answer.
+    const stored = toChatMessages([
+      ask,
+      { content: note, role: 'assistant', timestamp: 2, tool_calls: [tool] },
+      { content: 'ok', role: 'tool', timestamp: 3, tool_call_id: 'tc' },
+      { content: answer, role: 'assistant', timestamp: 4 }
+    ])
+    // The same turn live: the note sealed as an interim, then the tool and the streaming answer.
+    const live: ChatMessage[] = [
+      user('u1', ask.content),
+      assistant('a1', note, { interim: true }),
+      {
+        id: 'a2',
+        parts: [{ args: {}, toolCallId: 'tc', toolName: 'todo', type: 'tool-call' }, { text: answer, type: 'text' }],
+        role: 'assistant'
+      } as ChatMessage
+    ]
+
+    for (const turn of [stored, live]) {
+      expect(collectUnspokenTurnSpeech(turn, null, undefined, { answerOnly: true })?.text).toBe(answer)
+      // Chained voice still reads the whole turn.
+      expect(collectUnspokenTurnSpeech(turn, null)?.text).toContain(note)
+    }
+
+    // A turn that ended right after its tool, with no words after it, still answers with what it said.
+    const toolLast = toChatMessages([ask, { content: note, role: 'assistant', timestamp: 2, tool_calls: [tool] }])
+    expect(collectUnspokenTurnSpeech(toolLast, null, undefined, { answerOnly: true, turnRunning: true })).toBeNull()
+    expect(collectUnspokenTurnSpeech(toolLast, null, undefined, { answerOnly: true })?.text).toBe(note)
+  })
+
   // display_metadata.voice_aside is not in the typed TimelineDisplayMetadata union: hydration reads it
   // off the raw object, as from a stored row.
   const voiceAsideRow = (content: string): SessionMessage => ({

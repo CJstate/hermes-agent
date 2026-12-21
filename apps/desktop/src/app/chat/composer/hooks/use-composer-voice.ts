@@ -248,16 +248,20 @@ export function useComposerVoice({
    * turn could not take any more (it was already finishing) runs as its own
    * follow-up turn; the backend flags that row (`voiceAside`): it continues the turn.
    */
-  const pendingTurnResponse = () => {
+  const turnSpeech = (answerOnly: boolean) => {
     const messages = $messages.get()
 
     return collectUnspokenTurnSpeech(
       messages,
       resolveSpokenReply(sessionId, messages)?.id ?? null,
       message => message.voiceAside === true,
-      { turnRunning: busyRef.current }
+      { answerOnly, turnRunning: busyRef.current }
     )
   }
+
+  const pendingTurnResponse = () => turnSpeech(false)
+  /** A live voice is handed the answer to say: the turn's text after its last tool call. */
+  const pendingLiveAnswer = () => turnSpeech(true)
 
   const consumePendingResponse = () => {
     const messages = $messages.get()
@@ -549,7 +553,7 @@ export function useComposerVoice({
     onSteer: onSteer ? text => onSteer(text, 'interrupt', spokenAside('live')) : undefined,
     beginSpokenLine,
     onSubmit: submitLiveDelegation,
-    pendingResponse: pendingTurnResponse,
+    pendingResponse: pendingLiveAnswer,
     seedHistory: seedLiveHistory
   })
 

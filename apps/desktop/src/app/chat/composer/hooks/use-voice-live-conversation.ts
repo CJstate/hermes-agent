@@ -237,9 +237,12 @@ export function useVoiceLiveConversation({
   // Hermes' reply is playing: later sentences follow it without waiting for silence, until the
   // user speaks over it (then the voice answers them first, and the rest waits for quiet).
   const resultFlowingRef = useRef(false)
-  const lastSpokenDelegationRef = useRef<null | string>(null)
-  const retriedSpeechRef = useRef<null | string>(null)
-  const retryTimerRef = useRef<null | ReturnType<typeof window.setTimeout>>(null)
+  // What this delegation's reply handed the voice, per hand-off, and the delegation that settled
+  // after handing its answer over: a reading the voice never started is offered again, once.
+  const handedRef = useRef<{ content: string; sentences: string[] }[]>([])
+  const settledSpokenRef = useRef<null | string>(null)
+  const reofferedRef = useRef<null | string>(null)
+  const reofferTimerRef = useRef<null | number>(null)
   // The card asked aloud and the user's spoken answer to it.
   const [askedCard] = useState(() => new LiveAskedCard(() => latest.current.voicePrompts))
   const wasEnabledRef = useRef(enabled)
@@ -352,16 +355,21 @@ export function useVoiceLiveConversation({
 
   /** The request was replaced (a redirect, a cancel, a newer request): nothing of its reply is
    *  said from here, including what the transport still holds for the voice to read. */
+  const cancelReoffer = useCallback(() => {
+    handedRef.current = []
+    settledSpokenRef.current = null
+
+    if (reofferTimerRef.current !== null) {
+      window.clearInterval(reofferTimerRef.current)
+      reofferTimerRef.current = null
+    }
+  }, [])
+
   const forgetUnsaid = useCallback(() => {
     ledger.clear()
-    if (retryTimerRef.current !== null) {
-      window.clearTimeout(retryTimerRef.current)
-      retryTimerRef.current = null
-    }
-    lastSpokenDelegationRef.current = null
-    retriedSpeechRef.current = null
+    cancelReoffer()
     sessionRef.current?.dropQueuedSpeech?.()
-  }, [ledger])
+  }, [cancelReoffer, ledger])
 
   const refreshStatus = useCallback(() => {
     if (!sessionRef.current) {
@@ -388,14 +396,7 @@ export function useVoiceLiveConversation({
       utteranceTimerRef.current = null
     }
 
-    if (retryTimerRef.current !== null) {
-      window.clearTimeout(retryTimerRef.current)
-      retryTimerRef.current = null
-    }
-
-    lastSpokenDelegationRef.current = null
-    retriedSpeechRef.current = null
-
+    cancelReoffer()
     userUtteranceRef.current = ''
     spokenLines.flush()
     finishedNote.cancel()
@@ -409,7 +410,7 @@ export function useVoiceLiveConversation({
     setMuted(false)
     levelStore.set(0)
     setStatus('idle')
-  }, [finishedNote, ledger, levelStore, micFeed, setDelegation, spokenLines])
+  }, [cancelReoffer, finishedNote, ledger, levelStore, micFeed, setDelegation, spokenLines])
 
   const start = useCallback(async () => {
     if (sessionRef.current || startingRef.current) {
@@ -809,40 +810,45 @@ export function useVoiceLiveConversation({
         levelStore.set(speaking ? 0.6 : 0)
         refreshStatus()
       }),
+      // The voice never started a reading of Hermes' answer: offer it again, once, when the floor
+      // is free. Still driving: its sentences are un-marked, so the reply hands them over again in
+      // order. Settled: it is said again as it was. A newer request (forgetUnsaid) drops it.
       onSpeechUnheard: whileCurrent((delegationId, content) => {
-        if (!delegationId || !content.trim()) {
+        if (!delegationId || reofferedRef.current === delegationId) {
           return
         }
-        if (delegationRef.current !== null && delegationRef.current !== delegationId) {
-          return
-        }
-        if (delegationRef.current === null && lastSpokenDelegationRef.current !== delegationId) {
-          return
-        }
-        if (retriedSpeechRef.current === delegationId) {
-          return
-        }
-        retriedSpeechRef.current = delegationId
-        const attempt = (triesLeft: number) => {
-          retryTimerRef.current = null
-          if (sessionRef.current !== session) {
-            return
+
+        if (delegationRef.current === delegationId) {
+          const unheard = handedRef.current.filter(handed => content.includes(handed.content))
+
+          if (unheard.length) {
+            reofferedRef.current = delegationId
+            ledger.unmark(unheard.flatMap(handed => handed.sentences))
+            handedRef.current = handedRef.current.filter(handed => !unheard.includes(handed))
+            resultFlowingRef.current = false
           }
-          if (delegationRef.current !== null && delegationRef.current !== delegationId) {
-            return
-          }
-          if (delegationRef.current === null && lastSpokenDelegationRef.current !== delegationId) {
-            return
-          }
-          if (floor.free(Date.now())) {
+
+          return
+        }
+
+        if (delegationRef.current !== null || settledSpokenRef.current !== delegationId || !content.trim()) {
+          return
+        }
+
+        reofferedRef.current = delegationId
+
+        if (reofferTimerRef.current !== null) {
+          window.clearInterval(reofferTimerRef.current)
+        }
+
+        reofferTimerRef.current = window.setInterval(() => {
+          if (sessionRef.current !== session || delegationRef.current !== null || settledSpokenRef.current !== delegationId) {
+            cancelReoffer()
+          } else if (floorRef.current.free(Date.now())) {
+            cancelReoffer()
             session.speak(delegationId, content)
-            return
           }
-          if (triesLeft > 0) {
-            retryTimerRef.current = window.setTimeout(() => attempt(triesLeft - 1), 250)
-          }
-        }
-        attempt(8)
+        }, 200)
       })
     }
 
@@ -891,10 +897,12 @@ export function useVoiceLiveConversation({
     }
   }, [
     askedCard,
+    cancelReoffer,
     corrections,
     end,
     finishedNote,
     forgetUnsaid,
+    ledger,
     levelStore,
     micFeed,
     refreshStatus,
@@ -987,9 +995,9 @@ export function useVoiceLiveConversation({
       const mayRelease = resultFlowingRef.current ? !floorRef.current.userTalking(now) : floorRef.current.free(now)
 
       if (unsaid.length > 0 && mayRelease) {
-        lastSpokenDelegationRef.current = delegationId
         session.speak(delegationId, unsaid.join(' '))
         ledger.mark(unsaid)
+        handedRef.current.push({ content: unsaid.join(' '), sentences: unsaid })
         resultFlowingRef.current = true
         corrections.resultHandedOff()
       }
@@ -1040,6 +1048,7 @@ export function useVoiceLiveConversation({
 
       if (response) {
         if (driveReply(response, now, idleSettled)) {
+          settledSpokenRef.current = ledger.empty ? null : delegationId
           setDelegation(null)
           finishedNote.schedule(session, delegationId, response.text)
           refreshStatus()
